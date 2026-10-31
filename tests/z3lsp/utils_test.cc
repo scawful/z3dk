@@ -3,6 +3,7 @@
 #include <vector>
 #include <string>
 #include <functional>
+#include <utility>
 
 #define ASSERT_EQ(a, b) \
     if ((a) != (b)) { \
@@ -20,11 +21,13 @@
 // Forward declarations
 void TestFindReferences();
 void TestIsImmediateOperand();
+void TestUrlDecode();
 
 int main() {
     std::cout << "Running z3lsp utils tests..." << std::endl;
     TestFindReferences();
     TestIsImmediateOperand();
+    TestUrlDecode();
     std::cout << "All tests passed!" << std::endl;
     return 0;
 }
@@ -87,4 +90,35 @@ void TestIsImmediateOperand() {
     ASSERT_TRUE(!IsImmediateOperand("  LDA #$10 : STA "));
     ASSERT_TRUE(!IsImmediateOperand("  %Macro(#$10, "));
     ASSERT_TRUE(!IsImmediateOperand("  db \"#\", "));
+}
+
+void TestUrlDecode() {
+    using z3lsp::UrlDecode;
+    const std::vector<std::pair<std::string, std::string>> cases = {
+        {"", ""},
+        {"a+b.asm", "a+b.asm"},
+        {"folder%20name/main.asm", "folder name/main.asm"},
+        {"%2f%2F%41%61", "//Aa"},
+        {"%E2%98%83.asm", "\xE2\x98\x83.asm"},
+        {"\xE2\x98\x83.asm", "\xE2\x98\x83.asm"},
+        {"%2520", "%20"},
+        {"%", "%"},
+        {"%2", "%2"},
+        {"%GG", "%GG"},
+        {"%2G", "%2G"},
+        {"%G2", "%G2"},
+        {"%+1", "%+1"},
+        {"%-1", "%-1"},
+        {"% 1", "% 1"},
+        {"%1 ", "%1 "},
+        {"%2G%20main.asm", "%2G main.asm"},
+    };
+    for (const auto& [encoded, decoded] : cases) {
+        ASSERT_EQ(UrlDecode(encoded), decoded);
+    }
+    ASSERT_EQ(z3lsp::UriToPath("file:///project%20name/%E2%98%83.asm"),
+              "/project name/\xE2\x98\x83.asm");
+    ASSERT_EQ(z3lsp::UriToPath("file:///project/%2G.asm"), "/project/%2G.asm");
+    std::cout << "URL decoding: " << cases.size()
+              << " cases and 2 URI consumer cases passed." << std::endl;
 }

@@ -14,12 +14,14 @@ std::string UrlDecode(std::string_view text) {
   std::string out;
   out.reserve(text.size());
   for (size_t i = 0; i < text.size(); ++i) {
-    if (text[i] == '%' && i + 2 < text.size()) {
+    if (text[i] == '%' && i + 2 < text.size() &&
+        std::isxdigit(static_cast<unsigned char>(text[i + 1])) != 0 &&
+        std::isxdigit(static_cast<unsigned char>(text[i + 2])) != 0) {
       char hex[3] = {static_cast<char>(text[i + 1]),
                      static_cast<char>(text[i + 2]), '\0'};
       char* end = nullptr;
       long value = std::strtol(hex, &end, 16);
-      if (end != hex) {
+      if (end == hex + 2) {
         out.push_back(static_cast<char>(value));
         i += 2;
         continue;

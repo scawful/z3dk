@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cctype>
 #include <cstdint>
 #include <filesystem>
@@ -7,6 +8,7 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -15,6 +17,10 @@
 #include "z3dk_core/emit.h"
 #include "z3dk_core/sha256.h"
 #include "z3dk_core/lint.h"
+
+#ifndef Z3DK_GIT_SHA
+#define Z3DK_GIT_SHA "unknown"
+#endif
 
 #ifdef _WIN32
 #include <io.h>
@@ -62,11 +68,13 @@ struct CliOptions {
   std::string stdin_name;
   std::optional<size_t> rom_size;
   bool blank_rom = false;
-  int lint_m_width_bytes = 1;
-  int lint_x_width_bytes = 1;
-  bool lint_warn_unknown_width = true;
-  bool lint_warn_branch_outside_bank = true;
-  bool lint_warn_org_collision = true;
+  std::optional<int> lint_m_width_bytes;
+  std::optional<int> lint_x_width_bytes;
+  std::optional<bool> lint_warn_unknown_width;
+  std::optional<bool> lint_warn_branch_outside_bank;
+  std::optional<bool> lint_warn_org_collision;
+  std::optional<bool> lint_strict;
+  std::vector<std::string> lint_error_rules;
   bool inject_snes_registers = false;
   bool show_summary = false;
   bool show_help = false;
@@ -104,6 +112,9 @@ void PrintUsage(const char* name) {
       << "  --lint-no-unknown-width  Disable M/X unknown width warnings\n"
       << "  --lint-no-branch         Disable branch-outside-bank warnings\n"
       << "  --lint-no-org            Disable ORG collision warnings\n"
+      << "  --lint-strict            Fail build on any configured lint diagnostic\n"
+      << "  --no-lint-strict         Disable strict lint failure from config\n"
+      << "  --lint-error[=<rules>]   Promote all or comma-separated lint rules to errors\n"
       << "  --inject-snes-registers  Pre-define standard SNES hardware registers\n"
       << "  --summary                Enable CLI summary output\n"
       << "  --no-summary             Disable CLI summary output\n"
@@ -212,6 +223,99 @@ bool ParseByteSize(const std::string& raw, size_t* size_out,
 
   *size_out = static_cast<size_t>(value * multiplier);
   return true;
+}
+
+std::string NormalizeLintRuleName(std::string_view rule) {
+  std::string out;
+  out.reserve(rule.size());
+  for (char c : rule) {
+    if (std::isspace(static_cast<unsigned char>(c))) {
+      continue;
+    }
+    if (c == '_') {
+      out.push_back('-');
+    } else {
+      out.push_back(
+          static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    }
+  }
+  return out;
+}
+
+bool MatchesLintRule(const z3dk::Diagnostic& diag, std::string_view raw_rule) {
+  std::string rule = NormalizeLintRuleName(raw_rule);
+  if (rule.empty()) {
+    return false;
+  }
+  if (rule == "all" || rule == "*") {
+    return true;
+  }
+  if (rule == "spawn-unchecked") {
+    rule = "spawn-result-unchecked";
+  }
+  const std::string& msg = diag.message;
+  std::string bracketed = "[" + rule + "]";
+  if (msg.rfind(bracketed, 0) == 0) {
+    return true;
+  }
+  if (rule == "org-collision") {
+    return msg.rfind("ORG collision:", 0) == 0;
+  }
+  if (rule == "prohibited-memory-range" || rule == "prohibited-memory-ranges") {
+    return msg.rfind("Write to prohibited memory range", 0) == 0;
+  }
+  if (rule == "unauthorized-hook") {
+    return msg.rfind("Unauthorized hook at ", 0) == 0;
+  }
+  if (rule == "bank-capacity" || rule == "bank-full") {
+    return msg.rfind("Bank $", 0) == 0;
+  }
+  if (rule == "unknown-width") {
+    return msg.rfind("Immediate size depends on ", 0) == 0;
+  }
+  if (rule == "branch-outside-bank") {
+    return msg.rfind("Branch target leaves current bank", 0) == 0;
+  }
+  if (rule == "stack-balance") {
+    return msg.rfind("Stack ", 0) == 0;
+  }
+  if (rule == "hook-return") {
+    return msg.rfind("Hook at ", 0) == 0 &&
+           msg.find("returns with RTS") != std::string::npos;
+  }
+  if (rule == "unused-symbols" || rule == "unused-label") {
+    return msg.rfind("Unused label:", 0) == 0;
+  }
+  return false;
+}
+
+void PrintDiagnostic(const z3dk::Diagnostic& diag, bool use_color) {
+  if (!diag.raw.empty()) {
+    std::cerr << diag.raw << "\n";
+    return;
+  }
+  if (use_color) {
+    std::cerr << kColorBold << diag.filename << kColorReset;
+    if (diag.line > 0) {
+      std::cerr << ":" << kColorCyan << diag.line << kColorReset;
+    }
+    std::cerr << ": ";
+    if (diag.severity == z3dk::DiagnosticSeverity::kError) {
+      std::cerr << kColorRed << "error" << kColorReset;
+    } else {
+      std::cerr << kColorYellow << "warning" << kColorReset;
+    }
+    std::cerr << ": " << diag.message << "\n";
+  } else {
+    const char* level = diag.severity == z3dk::DiagnosticSeverity::kError
+                            ? "error"
+                            : "warning";
+    std::cerr << diag.filename;
+    if (diag.line > 0) {
+      std::cerr << ":" << diag.line;
+    }
+    std::cerr << ": " << level << ": " << diag.message << "\n";
+  }
 }
 
 std::optional<std::pair<std::string, std::string>> ParseDefine(const std::string& text) {
@@ -539,6 +643,38 @@ bool ParseArgs(int argc, const char* argv[], CliOptions* options,
       options->lint_warn_org_collision = false;
       continue;
     }
+    if (arg == "--lint-strict") {
+      options->lint_strict = true;
+      continue;
+    }
+    if (arg == "--no-lint-strict") {
+      options->lint_strict = false;
+      continue;
+    }
+    if (arg == "--lint-error") {
+      options->lint_strict = true;
+      continue;
+    }
+    if (arg.rfind("--lint-error=", 0) == 0) {
+      std::string value = arg.substr(std::string("--lint-error=").size());
+      std::stringstream ss(value);
+      std::string item;
+      bool added = false;
+      while (std::getline(ss, item, ',')) {
+        std::string normalized = NormalizeLintRuleName(item);
+        if (!normalized.empty()) {
+          options->lint_error_rules.push_back(std::move(normalized));
+          added = true;
+        }
+      }
+      if (!added) {
+        if (error) {
+          *error = "--lint-error requires at least one rule name";
+        }
+        return false;
+      }
+      continue;
+    }
     if (arg == "--inject-snes-registers") {
       options->inject_snes_registers = true;
       continue;
@@ -851,7 +987,7 @@ int main(int argc, const char* argv[]) {
     }
 
     if (options.show_version) {
-      std::cout << "z3asm (Z3DK)\n";
+      std::cout << "z3asm (Z3DK " << Z3DK_GIT_SHA << ")\n";
       return 0;
     }
 
@@ -909,6 +1045,10 @@ int main(int argc, const char* argv[]) {
     }
   }
 
+  bool use_color = isatty(fileno(stderr));
+  int total_errors = 0;
+  int total_warnings = 0;
+
   z3dk::Config config;
   if (!config_path.empty()) {
     std::string config_error;
@@ -916,6 +1056,16 @@ int main(int argc, const char* argv[]) {
     if (!config_error.empty()) {
       std::cerr << config_error << "\n";
       return 1;
+    }
+
+    for (const auto& unk : config.unknown_keys) {
+      z3dk::Diagnostic diag;
+      diag.severity = z3dk::DiagnosticSeverity::kWarning;
+      diag.filename = config_path;
+      diag.line = unk.line;
+      diag.message = "unknown config key '" + unk.QualifiedName() + "'";
+      PrintDiagnostic(diag, use_color);
+      total_warnings++;
     }
 
     // Apply presets
@@ -1039,51 +1189,81 @@ int main(int argc, const char* argv[]) {
   z3dk::AssembleResult result = assembler.Assemble(assemble_options);
   RelativizeSourcePaths(&result);
 
-  bool use_color = isatty(fileno(stderr));
-  int total_errors = 0;
-  int total_warnings = 0;
-
   for (const auto& diag : result.diagnostics) {
     if (diag.severity == z3dk::DiagnosticSeverity::kError) {
       total_errors++;
     } else {
       total_warnings++;
     }
-
-    if (!diag.raw.empty()) {
-      std::cerr << diag.raw << "\n";
-      continue;
-    }
-
-    if (use_color) {
-      std::cerr << kColorBold << diag.filename << kColorReset;
-      if (diag.line > 0) {
-        std::cerr << ":" << kColorCyan << diag.line << kColorReset;
-      }
-      std::cerr << ": ";
-      if (diag.severity == z3dk::DiagnosticSeverity::kError) {
-        std::cerr << kColorRed << "error" << kColorReset;
-      } else {
-        std::cerr << kColorYellow << "warning" << kColorReset;
-      }
-      std::cerr << ": " << diag.message << "\n";
-    } else {
-      const char* level = diag.severity == z3dk::DiagnosticSeverity::kError
-                              ? "error"
-                              : "warning";
-      std::cerr << diag.filename;
-      if (diag.line > 0) {
-        std::cerr << ":" << diag.line;
-      }
-      std::cerr << ": " << level << ": " << diag.message << "\n";
-    }
+    PrintDiagnostic(diag, use_color);
   }
 
   for (const auto& print : result.prints) {
     std::cout << print << "\n";
   }
 
-  if (result.success) {
+  const bool lint_strict =
+      options.lint_strict.value_or(config.lint_strict.value_or(false));
+  const bool has_lint_emit = std::any_of(
+      options.emits.begin(), options.emits.end(),
+      [](const EmitTarget& emit) {
+        return emit.kind == EmitTarget::Kind::kLint;
+      });
+  const bool enforce_lint = lint_strict || !options.lint_error_rules.empty();
+  const bool should_run_lint = has_lint_emit || enforce_lint;
+
+  std::optional<z3dk::LintResult> lint_result;
+  bool lint_failed = false;
+  if (should_run_lint) {
+    z3dk::LintOptions lint_options;
+    z3dk::ApplyLintConfig(config, &lint_options);
+    if (options.lint_m_width_bytes.has_value()) {
+      lint_options.default_m_width_bytes = *options.lint_m_width_bytes;
+    }
+    if (options.lint_x_width_bytes.has_value()) {
+      lint_options.default_x_width_bytes = *options.lint_x_width_bytes;
+    }
+    if (options.lint_warn_unknown_width.has_value()) {
+      lint_options.warn_unknown_width = *options.lint_warn_unknown_width;
+    }
+    if (options.lint_warn_branch_outside_bank.has_value()) {
+      lint_options.warn_branch_outside_bank =
+          *options.lint_warn_branch_outside_bank;
+    }
+    if (options.lint_warn_org_collision.has_value()) {
+      lint_options.warn_org_collision = *options.lint_warn_org_collision;
+    }
+    lint_result = z3dk::RunLint(result, lint_options);
+
+    if (lint_strict) {
+      for (auto& diag : lint_result->diagnostics) {
+        diag.severity = z3dk::DiagnosticSeverity::kError;
+      }
+    } else if (!options.lint_error_rules.empty()) {
+      for (auto& diag : lint_result->diagnostics) {
+        for (const auto& rule : options.lint_error_rules) {
+          if (MatchesLintRule(diag, rule)) {
+            diag.severity = z3dk::DiagnosticSeverity::kError;
+            break;
+          }
+        }
+      }
+    }
+
+    if (enforce_lint) {
+      for (const auto& diag : lint_result->diagnostics) {
+        if (diag.severity == z3dk::DiagnosticSeverity::kError) {
+          lint_failed = true;
+          total_errors++;
+          PrintDiagnostic(diag, use_color);
+        }
+      }
+    }
+  }
+
+  const bool overall_success = result.success && !lint_failed;
+
+  if (overall_success) {
     if (!options.rom_path.empty()) {
       if (!WriteBinaryFile(options.rom_path, result.rom_data, &error)) {
         std::cerr << error << "\n";
@@ -1110,12 +1290,11 @@ int main(int argc, const char* argv[]) {
     }
   }
 
-  std::optional<z3dk::LintResult> lint_result;
   // Failed assemblies may still emit diagnostics/lint/annotations for editors.
   // Never emit hooks.json without a successful ROM image + sha256 binding —
   // a hooks payload without rom.sha256 can be applied to the wrong ROM.
   auto should_emit = [&](EmitTarget::Kind kind) {
-    if (result.success) {
+    if (overall_success) {
       return true;
     }
     return kind == EmitTarget::Kind::kDiagnostics ||
@@ -1145,23 +1324,12 @@ int main(int argc, const char* argv[]) {
         contents = z3dk::SymbolsToJson(result);
         break;
       case EmitTarget::Kind::kLint: {
-        if (!lint_result.has_value()) {
-          z3dk::LintOptions lint_options;
-          lint_options.default_m_width_bytes = options.lint_m_width_bytes;
-          lint_options.default_x_width_bytes = options.lint_x_width_bytes;
-          lint_options.warn_unknown_width = options.lint_warn_unknown_width;
-          lint_options.warn_branch_outside_bank =
-              options.lint_warn_branch_outside_bank;
-          lint_options.warn_org_collision = options.lint_warn_org_collision;
-          if (config.warn_unused_symbols.has_value()) {
-            lint_options.warn_unused_symbols = *config.warn_unused_symbols;
-          }
-          z3dk::ApplyPeepholeLintConfig(config, &lint_options);
-          lint_result = z3dk::RunLint(result, lint_options);
-        }
-        bool lint_success = lint_result->success() && result.success;
-        contents = z3dk::DiagnosticsListToJson(lint_result->diagnostics,
-                                               lint_success);
+        bool lint_success = lint_result.has_value() && lint_result->success() &&
+                            result.success;
+        contents = z3dk::DiagnosticsListToJson(
+            lint_result.has_value() ? lint_result->diagnostics
+                                    : std::vector<z3dk::Diagnostic>{},
+            lint_success);
         break;
       }
       case EmitTarget::Kind::kHooks: {
@@ -1169,7 +1337,7 @@ int main(int argc, const char* argv[]) {
         // reject hooks that do not belong to a given patched ROM.
         std::string rom_sha256;
         uint64_t rom_size = 0;
-        if (result.success && !options.rom_path.empty()) {
+        if (overall_success && !options.rom_path.empty()) {
           rom_sha256 = z3dk::Sha256Hex(result.rom_data);
           rom_size = result.rom_data.size();
         }
@@ -1187,7 +1355,7 @@ int main(int argc, const char* argv[]) {
     }
   }
 
-  if (interactive_mode) {
+  if (interactive_mode && overall_success) {
     std::cout << "Assembling completed without problems.\n";
   }
 
@@ -1195,10 +1363,10 @@ int main(int argc, const char* argv[]) {
     // CLI Summary
     bool out_tty = isatty(fileno(stdout));
     if (out_tty) {
-      std::cout << "\n" << (result.success ? kColorGreen : kColorRed) << "Result: "
-                << (result.success ? "SUCCESS" : "FAILURE") << kColorReset << "\n";
+      std::cout << "\n" << (overall_success ? kColorGreen : kColorRed) << "Result: "
+                << (overall_success ? "SUCCESS" : "FAILURE") << kColorReset << "\n";
     } else {
-      std::cout << "\nResult: " << (result.success ? "SUCCESS" : "FAILURE") << "\n";
+      std::cout << "\nResult: " << (overall_success ? "SUCCESS" : "FAILURE") << "\n";
     }
 
     int total_bytes = 0;
@@ -1211,5 +1379,5 @@ int main(int argc, const char* argv[]) {
               << " bytes written.\n";
   }
 
-  return result.success ? 0 : 1;
+  return overall_success ? 0 : 1;
 }

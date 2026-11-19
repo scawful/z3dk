@@ -37,6 +37,8 @@ struct LintOptions {
   bool warn_forced_width_truncation = true;
   // spawn-result-unchecked: spawn call result used via ,Y before a test.
   bool warn_spawn_unchecked = true;
+  bool warn_poof_guard_missing = true;
+  bool warn_cross_file_pushpc = true;
   // Per-slot table address ranges (end exclusive). Empty disables the rule.
   std::vector<MemoryRange> slot_table_ranges;
   // Singleton addresses inside slot_table_ranges that are not per-slot.
@@ -80,6 +82,10 @@ std::vector<MemoryRange> AlttpSpriteSlotTableRanges();
 // Copies the peephole-rule keys (warn_* toggles, slot_table_ranges,
 // slot_table_exempt, spawn_routines) from a z3dk.toml config.
 void ApplyPeepholeLintConfig(const Config& config, LintOptions* options);
+
+// Copies all lint settings from a z3dk.toml config into `options`, overriding
+// only fields explicitly set in `config`.
+void ApplyLintConfig(const Config& config, LintOptions* options);
 
 }  // namespace z3dk
 

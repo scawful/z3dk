@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cctype>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <fstream>
@@ -143,6 +144,9 @@ constexpr const char* kRuleUnindexedSlotTable = "unindexed-slot-table";
 constexpr const char* kRuleForcedWidth = "forced-width-truncation";
 constexpr const char* kRuleSpawnUnchecked = "spawn-result-unchecked";
 
+constexpr const char* kRulePoofGuard = "poof-guard-missing";
+constexpr const char* kRuleCrossFilePushPc = "cross-file-pushpc-pullpc";
+
 class SourceText {
  public:
   explicit SourceText(const std::vector<MemoryFile>& overrides) {
@@ -172,6 +176,20 @@ class SourceText {
       return nullptr;
     }
     return &lines[static_cast<size_t>(line) - 1];
+  }
+
+  // Every line of `path`, loading overrides or disk. Empty when unavailable.
+  const std::vector<std::string>& Lines(const std::string& path) {
+    static const std::vector<std::string> kEmpty;
+    if (path.empty()) {
+      return kEmpty;
+    }
+    Line(path, 1);
+    auto it = cache_.find(path);
+    if (it == cache_.end()) {
+      return kEmpty;
+    }
+    return it->second;
   }
 
  private:
@@ -467,6 +485,345 @@ void AddRuleDiagnostic(LintResult* out, const char* rule,
                 std::string("[") + rule + "] " + message, address, sources);
 }
 
+void AddFileRuleDiagnostic(LintResult* out, const char* rule,
+                           const std::string& message, const std::string& path,
+                           int line) {
+  Diagnostic diag;
+  diag.severity = DiagnosticSeverity::kWarning;
+  diag.message = std::string("[") + rule + "] " + message;
+  diag.filename = path;
+  diag.line = line;
+  diag.column = 1;
+  out->diagnostics.push_back(std::move(diag));
+}
+
+bool StatementStartsWith(const std::string& upper, std::string_view mnemonic) {
+  if (upper.size() < mnemonic.size() ||
+      upper.compare(0, mnemonic.size(), mnemonic) != 0) {
+    return false;
+  }
+  if (upper.size() == mnemonic.size()) {
+    return true;
+  }
+  char next = upper[mnemonic.size()];
+  return next == '.' || std::isspace(static_cast<unsigned char>(next));
+}
+
+// A column-0 style label (`Name:`), not a local `.name` or `+`/`-` label.
+bool ParseGlobalLabel(const std::string& code, std::string* name,
+                      std::string* trailing) {
+  std::string trimmed = TrimView(code);
+  if (trimmed.empty() || trimmed[0] == '.' || trimmed[0] == '+' ||
+      trimmed[0] == '-') {
+    return false;
+  }
+  if (!(std::isalpha(static_cast<unsigned char>(trimmed[0])) ||
+        trimmed[0] == '_')) {
+    return false;
+  }
+  size_t i = 0;
+  while (i < trimmed.size() && IsIdentChar(trimmed[i])) {
+    ++i;
+  }
+  if (i == 0 || i >= trimmed.size() || trimmed[i] != ':') {
+    return false;
+  }
+  if (name) {
+    *name = trimmed.substr(0, i);
+  }
+  if (trailing) {
+    *trailing = TrimView(trimmed.substr(i + 1));
+  }
+  return true;
+}
+
+bool IsLongEntryName(const std::string& name) {
+  return name.size() >= 5 && name.compare(name.size() - 5, 5, "_Long") == 0;
+}
+
+bool IsDrawStatement(const std::string& upper) {
+  if (!(StatementStartsWith(upper, "JSR") ||
+        StatementStartsWith(upper, "JSL"))) {
+    return false;
+  }
+  return upper.find("DRAW") != std::string::npos;
+}
+
+bool IsCheckActiveStatement(const std::string& upper) {
+  if (!(StatementStartsWith(upper, "JSR") ||
+        StatementStartsWith(upper, "JSL"))) {
+    return false;
+  }
+  return upper.find("SPRITE_CHECKACTIVE") != std::string::npos ||
+         upper.find("SPRITE_CHECKIFACTIVE") != std::string::npos;
+}
+
+bool MentionsSprState(const std::string& upper) {
+  auto pos = upper.find("SPRSTATE");
+  if (pos == std::string::npos) {
+    return false;
+  }
+  bool left = pos == 0 || !IsIdentChar(upper[pos - 1]);
+  size_t after = pos + 8;
+  bool right = after >= upper.size() || !IsIdentChar(upper[after]);
+  return left && right;
+}
+
+bool IsCmp06Statement(const std::string& upper) {
+  if (!StatementStartsWith(upper, "CMP")) {
+    return false;
+  }
+  auto hash = upper.find('#');
+  if (hash == std::string::npos) {
+    return false;
+  }
+  size_t i = hash + 1;
+  if (i < upper.size() && upper[i] == '$') {
+    ++i;
+  }
+  if (i >= upper.size() ||
+      !std::isxdigit(static_cast<unsigned char>(upper[i]))) {
+    return false;
+  }
+  char* end = nullptr;
+  unsigned long value = std::strtoul(upper.c_str() + i, &end, 16);
+  return end != upper.c_str() + i && value == 0x06;
+}
+
+// Closest `!DeathAnimation = N` above this line, without crossing another
+// `_Long` entry. 1 means the sprite opts out of the vanilla death poof.
+int DeathAnimationBefore(const std::vector<std::string>& lines, int label_index) {
+  for (int i = label_index - 1; i >= 0 && label_index - i <= 80; --i) {
+    std::string code;
+    std::string comment;
+    SplitComment(lines[static_cast<size_t>(i)], &code, &comment);
+    std::string name;
+    if (ParseGlobalLabel(code, &name, nullptr) && IsLongEntryName(name)) {
+      break;
+    }
+    std::string upper = ToUpper(code);
+    auto pos = upper.find("!DEATHANIMATION");
+    if (pos == std::string::npos) {
+      continue;
+    }
+    auto eq = upper.find('=', pos);
+    if (eq == std::string::npos) {
+      continue;
+    }
+    std::string rest = TrimView(std::string_view(upper).substr(eq + 1));
+    if (!rest.empty() && rest[0] == '$') {
+      rest.erase(rest.begin());
+    }
+    if (rest.empty() || !std::isxdigit(static_cast<unsigned char>(rest[0]))) {
+      continue;
+    }
+    char* end = nullptr;
+    unsigned long value = std::strtoul(rest.c_str(), &end, 16);
+    if (end == rest.c_str()) {
+      continue;
+    }
+    return static_cast<int>(value);
+  }
+  return 0;
+}
+
+// K22: a sprite `_Long` entry that draws before Sprite_CheckActive, without
+// `LDA SprState,X : CMP #$06`, covers the vanilla death poof.
+void CheckPoofGuards(LintResult* out, const SourceIndex& sources,
+                     SourceText* text) {
+  std::set<std::string> seen;
+  for (const auto& [id, path] : sources.files) {
+    (void)id;
+    if (path.empty() || !seen.insert(path).second) {
+      continue;
+    }
+    const std::vector<std::string>& lines = text->Lines(path);
+    for (int i = 0; i < static_cast<int>(lines.size()); ++i) {
+      std::string code;
+      std::string comment;
+      SplitComment(lines[static_cast<size_t>(i)], &code, &comment);
+      std::string name;
+      std::string trailing;
+      if (!ParseGlobalLabel(code, &name, &trailing) || !IsLongEntryName(name)) {
+        continue;
+      }
+      if (DeathAnimationBefore(lines, i) == 1) {
+        continue;
+      }
+      struct Piece {
+        std::string statement;
+        std::string comment;
+        int line = 0;
+      };
+      std::vector<Piece> pieces;
+      auto add_line = [&](const std::string& line_code, const std::string& line_comment,
+                          int line_no) {
+        for (const auto& raw : SplitStatements(line_code)) {
+          if (TrimView(raw).empty()) {
+            continue;
+          }
+          pieces.push_back(Piece{raw, line_comment, line_no});
+        }
+      };
+      add_line(trailing, comment, i + 1);
+      for (int j = i + 1; j < static_cast<int>(lines.size()); ++j) {
+        std::string next_code;
+        std::string next_comment;
+        SplitComment(lines[static_cast<size_t>(j)], &next_code, &next_comment);
+        std::string next_name;
+        if (ParseGlobalLabel(next_code, &next_name, nullptr)) {
+          break;
+        }
+        add_line(next_code, next_comment, j + 1);
+      }
+      bool seen_state = false;
+      bool guarded = false;
+      int draw_line = 0;
+      bool draw_suppressed = false;
+      for (const auto& piece : pieces) {
+        std::string upper = ToUpper(TrimView(piece.statement));
+        if (IsCheckActiveStatement(upper)) {
+          // Draw-only helpers never call CheckActive; the poof is skipped
+          // only when a draw runs before the check that would play it.
+          if (draw_line != 0 && !guarded && !draw_suppressed) {
+            AddFileRuleDiagnostic(
+                out, kRulePoofGuard,
+                name + " draws before Sprite_CheckActive without "
+                       "LDA SprState,X / CMP #$06, so the death poof is covered",
+                path, draw_line);
+          }
+          break;
+        }
+        if (MentionsSprState(upper)) {
+          seen_state = true;
+        }
+        if (seen_state && IsCmp06Statement(upper)) {
+          guarded = true;
+        }
+        if (IsDrawStatement(upper) && !guarded && draw_line == 0) {
+          draw_line = piece.line;
+          draw_suppressed = IsSuppressed(piece.comment, kRulePoofGuard);
+        }
+      }
+    }
+  }
+}
+
+template <typename Fn>
+void ForEachPushPull(const std::string& code, Fn fn) {
+  bool in_double = false;
+  bool in_single = false;
+  for (size_t i = 0; i + 6 <= code.size(); ++i) {
+    char c = code[i];
+    if (c == '"' && !in_single) {
+      in_double = !in_double;
+      continue;
+    }
+    if (c == '\'' && !in_double) {
+      in_single = !in_single;
+      continue;
+    }
+    if (in_double || in_single) {
+      continue;
+    }
+    bool push = true;
+    bool match = true;
+    const char* word = "pushpc";
+    for (size_t k = 0; k < 6; ++k) {
+      char got = static_cast<char>(
+          std::tolower(static_cast<unsigned char>(code[i + k])));
+      if (got != word[k]) {
+        match = false;
+        break;
+      }
+    }
+    if (!match) {
+      push = false;
+      match = true;
+      word = "pullpc";
+      for (size_t k = 0; k < 6; ++k) {
+        char got = static_cast<char>(
+            std::tolower(static_cast<unsigned char>(code[i + k])));
+        if (got != word[k]) {
+          match = false;
+          break;
+        }
+      }
+    }
+    if (!match) {
+      continue;
+    }
+    bool left = i == 0 || !IsIdentChar(code[i - 1]);
+    bool right = i + 6 == code.size() || !IsIdentChar(code[i + 6]);
+    if (left && right) {
+      fn(push);
+      i += 5;
+    }
+  }
+}
+
+// K23: pushpc and pullpc must balance inside one file. A push closed by a
+// later file (or a pull that closes an earlier file) breaks `!DISABLE_*`
+// isolation and leaks the program counter across subsystems.
+void CheckCrossFilePushPc(LintResult* out, const SourceIndex& sources,
+                          SourceText* text) {
+  std::set<std::string> seen;
+  for (const auto& [id, path] : sources.files) {
+    (void)id;
+    if (path.empty() || !seen.insert(path).second) {
+      continue;
+    }
+    const std::vector<std::string>& lines = text->Lines(path);
+    std::vector<int> open_lines;
+    std::vector<std::string> open_comments;
+    bool in_macro = false;
+    for (int i = 0; i < static_cast<int>(lines.size()); ++i) {
+      std::string code;
+      std::string comment;
+      SplitComment(lines[static_cast<size_t>(i)], &code, &comment);
+      std::string upper = ToUpper(TrimView(code));
+      if (StatementStartsWith(upper, "MACRO")) {
+        in_macro = true;
+        continue;
+      }
+      if (StatementStartsWith(upper, "ENDMACRO")) {
+        in_macro = false;
+        continue;
+      }
+      if (in_macro) {
+        continue;
+      }
+      ForEachPushPull(code, [&](bool push) {
+        if (push) {
+          open_lines.push_back(i + 1);
+          open_comments.push_back(comment);
+          return;
+        }
+        if (!open_lines.empty()) {
+          open_lines.pop_back();
+          open_comments.pop_back();
+          return;
+        }
+        if (!IsSuppressed(comment, kRuleCrossFilePushPc)) {
+          AddFileRuleDiagnostic(
+              out, kRuleCrossFilePushPc,
+              "pullpc closes a pushpc opened in another file", path, i + 1);
+        }
+      });
+    }
+    for (size_t n = 0; n < open_lines.size(); ++n) {
+      if (IsSuppressed(open_comments[n], kRuleCrossFilePushPc)) {
+        continue;
+      }
+      AddFileRuleDiagnostic(
+          out, kRuleCrossFilePushPc,
+          "pushpc is not closed in this file; a later pullpc would pop it, "
+          "and skipping this file under !DISABLE_* leaks the program counter",
+          path, open_lines[n]);
+    }
+  }
+}
+
 }  // namespace
 
 std::vector<MemoryRange> AlttpSpriteSlotTableRanges() {
@@ -510,6 +867,63 @@ void ApplyPeepholeLintConfig(const Config& config, LintOptions* options) {
   if (!config.spawn_routines.empty()) {
     options->spawn_routines = config.spawn_routines;
   }
+  if (config.warn_poof_guard_missing.has_value()) {
+    options->warn_poof_guard_missing = *config.warn_poof_guard_missing;
+  }
+  if (config.warn_cross_file_pushpc.has_value()) {
+    options->warn_cross_file_pushpc = *config.warn_cross_file_pushpc;
+  }
+  if (!config.slot_table_ranges.empty()) {
+    options->slot_table_ranges = config.slot_table_ranges;
+  } else if (config.preset.has_value() && *config.preset == "alttp") {
+    options->slot_table_ranges = AlttpSpriteSlotTableRanges();
+  }
+  if (!config.slot_table_exempt.empty()) {
+    options->slot_table_exempt = config.slot_table_exempt;
+  }
+  if (!config.spawn_routines.empty()) {
+    options->spawn_routines = config.spawn_routines;
+  }
+}
+
+void ApplyLintConfig(const Config& config, LintOptions* options) {
+  if (!options) {
+    return;
+  }
+  if (config.lint_m_width_bytes.has_value()) {
+    options->default_m_width_bytes = *config.lint_m_width_bytes;
+  }
+  if (config.lint_x_width_bytes.has_value()) {
+    options->default_x_width_bytes = *config.lint_x_width_bytes;
+  }
+  if (config.warn_unknown_width.has_value()) {
+    options->warn_unknown_width = *config.warn_unknown_width;
+  }
+  if (config.warn_branch_outside_bank.has_value()) {
+    options->warn_branch_outside_bank = *config.warn_branch_outside_bank;
+  }
+  if (config.warn_org_collision.has_value()) {
+    options->warn_org_collision = *config.warn_org_collision;
+  }
+  if (config.warn_unused_symbols.has_value()) {
+    options->warn_unused_symbols = *config.warn_unused_symbols;
+  }
+  if (config.warn_unauthorized_hook.has_value()) {
+    options->warn_unauthorized_hook = *config.warn_unauthorized_hook;
+  }
+  if (config.warn_stack_balance.has_value()) {
+    options->warn_stack_balance = *config.warn_stack_balance;
+  }
+  if (config.warn_hook_return.has_value()) {
+    options->warn_hook_return = *config.warn_hook_return;
+  }
+  if (config.warn_bank_full_percent.has_value()) {
+    options->warn_bank_full_percent = *config.warn_bank_full_percent;
+  }
+  if (!config.prohibited_memory_ranges.empty()) {
+    options->prohibited_memory_ranges = config.prohibited_memory_ranges;
+  }
+  ApplyPeepholeLintConfig(config, options);
 }
 
 LintResult RunLint(const AssembleResult& result, const LintOptions& options) {
@@ -1670,6 +2084,13 @@ LintResult RunLint(const AssembleResult& result, const LintOptions& options) {
         out.diagnostics.push_back(std::move(diag));
       }
     }
+  }
+
+  if (options.warn_poof_guard_missing) {
+    CheckPoofGuards(&out, sources, &source_text);
+  }
+  if (options.warn_cross_file_pushpc) {
+    CheckCrossFilePushPc(&out, sources, &source_text);
   }
 
   // Unused Symbol Detection

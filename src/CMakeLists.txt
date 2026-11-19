@@ -42,6 +42,7 @@ endif()
 add_subdirectory(z3disasm)
 
 add_subdirectory(../tests/asar_cpp tests/asar_cpp)
+add_subdirectory(../tests/z3dk tests/z3dk)
 
 if(TARGET z3asm AND TARGET z3dk-core)
 	target_link_libraries(z3asm PRIVATE z3dk-core)

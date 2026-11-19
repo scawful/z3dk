@@ -1111,13 +1111,15 @@ int main(int argc, const char* argv[]) {
   }
 
   std::optional<z3dk::LintResult> lint_result;
+  // Failed assemblies may still emit diagnostics/lint/annotations for editors.
+  // Never emit hooks.json without a successful ROM image + sha256 binding —
+  // a hooks payload without rom.sha256 can be applied to the wrong ROM.
   auto should_emit = [&](EmitTarget::Kind kind) {
     if (result.success) {
       return true;
     }
     return kind == EmitTarget::Kind::kDiagnostics ||
            kind == EmitTarget::Kind::kLint ||
-           kind == EmitTarget::Kind::kHooks ||
            kind == EmitTarget::Kind::kAnnotations;
   };
 

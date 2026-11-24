@@ -1,9 +1,37 @@
-"""65816 relative branch control flow in the static analyzer."""
+"""65816 instruction boundaries and relative branches in the static analyzer."""
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
-from static_analyzer import RegisterState, StateTracker
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
+from static_analyzer import RegisterState, StateTracker, get_operand_size
+
+
+def test_all_operand_lengths_match_compiled_opcode_table(tmp_path):
+    compiler = shutil.which("c++") or shutil.which("clang++") or shutil.which("g++")
+    if not compiler:
+        pytest.skip("C++ compiler needed for independent opcode table comparison")
+    driver = tmp_path / "lengths.cc"
+    driver.write_text(
+        '#include "z3dk_core/opcode_table.h"\n'
+        '#include <cstdio>\n'
+        'int main() {\n'
+        '  for (int m = 1; m <= 2; ++m)\n'
+        '    for (int x = 1; x <= 2; ++x)\n'
+        '      for (int op = 0; op < 256; ++op)\n'
+        '        std::printf("%d\\n", z3dk::OperandSizeBytes(z3dk::GetOpcodeInfo(op).mode, m, x));\n'
+        '}\n'
+    )
+    exe = tmp_path / "lengths.exe"
+    subprocess.run([compiler, "-std=c++17", "-I", ROOT / "src", driver,
+                    ROOT / "src/z3dk_core/opcode_table.cc", "-o", exe], check=True)
+    reference = list(map(int, subprocess.check_output([exe]).splitlines()))
+    actual = [get_operand_size(op, m, x) for m in (1, 2) for x in (1, 2) for op in range(256)]
+    assert actual == reference
 
 
 def test_unconditional_and_conditional_successors():

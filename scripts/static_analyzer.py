@@ -750,32 +750,25 @@ class StateTracker:
                         self.pending.append((target, current_state.copy(), routine_start))
                 return
 
-            # Handle branches - queue both paths
             if opcode in BRANCH_OPCODES:
-                if opcode == 0x82:  # BRL - 16-bit relative
-                    offset = self.read_word(addr + 1)
-                    if offset is not None:
-                        if offset >= 0x8000:
-                            offset -= 0x10000
-                        target = next_addr + offset
-                else:  # 8-bit relative
-                    offset = self.read_byte(addr + 1)
-                    if offset is not None:
-                        if offset >= 0x80:
-                            offset -= 0x100
-                        target = next_addr + offset
-
-                if opcode == 0x80:  # BRA - unconditional
-                    self._record_call(addr, target, 'branch')
-                    self.pending.append((target, current_state.copy(), routine_start))
+                bank = addr & 0xFF0000
+                low = self.read_byte(bank | ((addr + 1) & 0xFFFF))
+                if low is None:
                     return
+                if opcode == 0x82:  # BRL has a signed 16-bit displacement.
+                    high = self.read_byte(bank | ((addr + 2) & 0xFFFF))
+                    if high is None:
+                        return
+                    offset = int.from_bytes((low, high), "little", signed=True)
                 else:
-                    # Conditional branch - continue both paths
-                    self._record_call(addr, target, 'branch')
-                    self.pending.append((target, current_state.copy(), routine_start))
-                    # Fall through to next instruction
-                    addr = next_addr
-                    continue
+                    offset = low - 0x100 if low & 0x80 else low
+                target = bank | ((next_addr + offset) & 0xFFFF)
+                self._record_call(addr, target, 'branch')
+                self.pending.append((target, current_state.copy(), routine_start))
+                if opcode in (0x80, 0x82):  # BRA and BRL have no fall-through.
+                    return
+                addr = bank | (next_addr & 0xFFFF)
+                continue
 
             # Normal instruction - continue to next
             addr = next_addr

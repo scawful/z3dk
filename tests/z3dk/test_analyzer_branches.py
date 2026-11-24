@@ -23,3 +23,11 @@ def test_truncated_displacements_do_not_produce_edges():
         tracker = StateTracker(bytes.fromhex(code))
         tracker.analyze_from(0x8000, RegisterState())
         assert tracker.cross_refs == []
+
+
+def test_room_flag_and_sprite_accesses_stay_on_instruction_boundaries():
+    # LDY #$0100, STZ $0123, STA $0D00,Y, LDA [$00], CMP #$1234, RTL.
+    code = bytes.fromhex("A0 00 01 9C 23 01 99 00 0D A7 00 C9 34 12 6B")
+    tracker = StateTracker(code)
+    tracker.analyze_from(0x8000, RegisterState(m_flag=False, x_flag=False))
+    assert set(tracker.visited) == {0x8000 + i for i in (0, 3, 6, 9, 11, 14)}

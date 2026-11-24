@@ -510,60 +510,35 @@ def pc_to_snes(pc: int, mapper: str = 'lorom') -> int:
     return -1
 
 
+# Operand bytes in opcode order, matching z3dk_core/opcode_table.cc.
+_M, _X = -1, -2
+_OPERAND_BYTES = (
+     1,  1,  1,  1,  1,  1,  1,  1,  0, _M,  0,  0,  2,  2,  2,  3,  # 00..0F
+     1,  1,  1,  1,  1,  1,  1,  1,  0,  2,  0,  0,  2,  2,  2,  3,  # 10..1F
+     2,  1,  3,  1,  1,  1,  1,  1,  0, _M,  0,  0,  2,  2,  2,  3,  # 20..2F
+     1,  1,  1,  1,  1,  1,  1,  1,  0,  2,  0,  0,  2,  2,  2,  3,  # 30..3F
+     0,  1,  1,  1,  2,  1,  1,  1,  0, _M,  0,  0,  2,  2,  2,  3,  # 40..4F
+     1,  1,  1,  1,  2,  1,  1,  1,  0,  2,  0,  0,  3,  2,  2,  3,  # 50..5F
+     0,  1,  2,  1,  1,  1,  1,  1,  0, _M,  0,  0,  2,  2,  2,  3,  # 60..6F
+     1,  1,  1,  1,  1,  1,  1,  1,  0,  2,  0,  0,  2,  2,  2,  3,  # 70..7F
+     1,  1,  2,  1,  1,  1,  1,  1,  0, _M,  0,  0,  2,  2,  2,  3,  # 80..8F
+     1,  1,  1,  1,  1,  1,  1,  1,  0,  2,  0,  0,  2,  2,  2,  3,  # 90..9F
+    _X,  1, _X,  1,  1,  1,  1,  1,  0, _M,  0,  0,  2,  2,  2,  3,  # A0..AF
+     1,  1,  1,  1,  1,  1,  1,  1,  0,  2,  0,  0,  2,  2,  2,  3,  # B0..BF
+    _X,  1,  1,  1,  1,  1,  1,  1,  0, _M,  0,  0,  2,  2,  2,  3,  # C0..CF
+     1,  1,  1,  1,  1,  1,  1,  1,  0,  2,  0,  0,  2,  2,  2,  3,  # D0..DF
+    _X,  1,  1,  1,  1,  1,  1,  1,  0, _M,  0,  0,  2,  2,  2,  3,  # E0..EF
+     1,  1,  1,  1,  2,  1,  1,  1,  0,  2,  0,  0,  2,  2,  2,  3,  # F0..FF
+)
+
+
 def get_operand_size(opcode: int, m_width: int, x_width: int) -> int:
-    """Get operand size for an opcode given M/X state."""
-    # This is a simplified version - full implementation would use opcode_table
-
-    # Immediate M-dependent: LDA, ADC, SBC, AND, ORA, EOR, CMP, BIT
-    imm_m = {0x09, 0x29, 0x49, 0x69, 0x89, 0xA9, 0xC9, 0xE9}
-    # Immediate X-dependent: LDX, LDY, CPX, CPY
-    imm_x = {0xA0, 0xA2, 0xC0, 0xE0}
-
-    # Check mode based on high nibble patterns
-    mode = opcode & 0x1F
-
-    if opcode in imm_m:
+    size = _OPERAND_BYTES[opcode]
+    if size == _M:
         return m_width
-    if opcode in imm_x:
+    if size == _X:
         return x_width
-
-    # Direct page modes
-    if mode in {0x05, 0x06, 0x07, 0x15, 0x16, 0x17}:
-        return 1
-    # Absolute modes
-    if mode in {0x0D, 0x0E, 0x0F, 0x1D, 0x1E, 0x1F}:
-        if (opcode & 0x0F) == 0x0F:  # Long modes
-            return 3
-        return 2
-    # Stack relative
-    if mode in {0x03, 0x13}:
-        return 1
-    # Relative branches
-    if opcode in {0x10, 0x30, 0x50, 0x70, 0x90, 0xB0, 0xD0, 0xF0, 0x80}:
-        return 1
-    if opcode in {0x82}:  # BRL
-        return 2
-    # Block move
-    if opcode in {0x44, 0x54}:
-        return 2
-    # JSR/JMP absolute
-    if opcode in {0x20, 0x4C, 0x6C, 0x7C, 0xFC}:
-        return 2
-    # JSL/JML long
-    if opcode in {0x22, 0x5C, 0xDC}:
-        return 3
-    # Immediate 8-bit always
-    if opcode in {0x00, 0x02, 0xC2, 0xE2}:  # BRK, COP, REP, SEP
-        return 1
-    # PEA, PER
-    if opcode in {0xF4, 0x62}:
-        return 2
-    # PEI
-    if opcode == 0xD4:
-        return 1
-
-    # Default: implied or accumulator
-    return 0
+    return size
 
 
 # =============================================================================

@@ -474,14 +474,16 @@ class AnalysisResult:
 def snes_to_pc(addr: int, mapper: str = 'lorom') -> int:
     """Convert SNES address to PC (file) offset."""
     if mapper == 'lorom':
-        bank = (addr >> 16) & 0xFF
+        if not 0 <= addr <= 0xFFFFFF:
+            return -1
+        bank = addr >> 16
         offset = addr & 0xFFFF
-        if bank < 0x40:
-            return (bank * 0x8000) + (offset - 0x8000)
-        elif 0x80 <= bank < 0xC0:
-            return ((bank - 0x80) * 0x8000) + (offset - 0x8000)
-        elif bank >= 0xC0:
-            return ((bank - 0xC0) * 0x8000) + (offset - 0x8000)
+        # Mirror the assembler's LoROM map (src/z3asm/libsmw.h).
+        if bank in (0x7E, 0x7F):
+            return -1
+        if offset < 0x8000 and not 0x40 <= (bank & 0x7F) < 0x70:
+            return -1
+        return ((bank & 0x7F) << 15) | (offset & 0x7FFF)
     elif mapper == 'hirom':
         bank = (addr >> 16) & 0xFF
         offset = addr & 0xFFFF
@@ -495,9 +497,12 @@ def snes_to_pc(addr: int, mapper: str = 'lorom') -> int:
 def pc_to_snes(pc: int, mapper: str = 'lorom') -> int:
     """Convert PC offset to SNES address."""
     if mapper == 'lorom':
+        if not 0 <= pc < 0x400000:
+            return -1
         bank = pc // 0x8000
-        offset = (pc % 0x8000) + 0x8000
-        return (bank << 16) | offset
+        if bank >= 0x7E:
+            bank |= 0x80  # The lower mirror here is WRAM.
+        return (bank << 16) | 0x8000 | (pc & 0x7FFF)
     elif mapper == 'hirom':
         bank = pc // 0x10000
         offset = pc % 0x10000

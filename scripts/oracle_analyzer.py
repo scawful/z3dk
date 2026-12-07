@@ -773,23 +773,59 @@ def check_hook_states(
     return violations
 
 
+def _routine_local_stack_ops(
+    stack_ops: list,
+    routine_start: int,
+    caller_addrs: set[int],
+) -> list:
+    """Slice stack_ops to only those executed inside `routine_start`.
+
+    StateTracker copies the caller's stack_ops into each JSR/JSL callee, so a
+    callee's return_state starts with the caller's unclosed prologue pushes
+    (e.g. NMI_Handler's `PHB : PHK : PLB` before `JSL Callee`). Slicing after
+    the last `JSR`/`JSL` call site that targets `routine_start` isolates the
+    callee's own stack operations.
+    """
+    if not caller_addrs:
+        return stack_ops
+    start_idx = 0
+    for idx, op in enumerate(stack_ops):
+        if op.opcode in ('JSR', 'JSL') and op.addr in caller_addrs:
+            start_idx = idx + 1
+    return stack_ops[start_idx:]
+
+
 def _count_dbr_pushes_and_pulls(
     stack_ops: list,
     rom_data: Optional[bytes] = None,
 ) -> tuple[int, int]:
-    """Count DBR pushes (PHB + DBR-setting PHK) vs PLB pulls.
+    """Count DBR pushes (PHB + DBR-setting PHK/PHA/PEA) vs PLB pulls.
 
-    Ignores synthetic RTL/trampoline PHK pushes (e.g. `PHK : PER ...`,
-    `PHK : PEA ...`, `PHK : PEI ...`, or any PHK not followed by a PLB)
-    so jump-table / long-return trampolines are not misclassified as
-    PHB/PLB imbalances while real `PHB` leaks and `PHB : PHK : PLB ... PLB`
-    patterns are tracked accurately.
+    Ignores synthetic RTL/trampoline PHK pushes (`PHK : PER/PEA/PEI`) and
+    counts `PHA : PLB` (`LDA #$7E : PHA : PLB`) and `PEA : PLB : PLB` bank
+    setups so real `PHB` leaks are caught without false-positive cascades.
     """
     pushes = 0
     pulls = 0
     for idx, op in enumerate(stack_ops):
         if op.opcode == 'PHB':
             pushes += 1
+        elif op.opcode == 'PHA':
+            # `LDA #$xx : PHA : PLB` sets DBR via A (1-byte push consumed by PLB)
+            if idx + 1 < len(stack_ops) and stack_ops[idx + 1].opcode == 'PLB':
+                pushes += 1
+            elif rom_data is not None:
+                pc = snes_to_pc(op.addr, 'lorom')
+                if 0 <= pc + 1 < len(rom_data) and rom_data[pc + 1] == 0xAB:
+                    pushes += 1
+        elif op.opcode == 'PEA':
+            # `PEA $xxxx : PLB : PLB` sets DBR via 2-byte push consumed by two PLBs
+            if (
+                idx + 2 < len(stack_ops)
+                and stack_ops[idx + 1].opcode == 'PLB'
+                and stack_ops[idx + 2].opcode == 'PLB'
+            ):
+                pushes += 2
         elif op.opcode == 'PHK':
             if idx + 1 < len(stack_ops) and stack_ops[idx + 1].opcode in ('PER', 'PEA', 'PEI'):
                 continue
@@ -825,6 +861,10 @@ def check_hook_abi(
 ) -> list[dict]:
     """Validate hook ABI expectations at return points."""
     issues = []
+    callers_by_target: dict[int, set[int]] = defaultdict(set)
+    for ref in getattr(tracker, 'cross_refs', ()):
+        if ref.kind in ('jsl', 'jsr'):
+            callers_by_target[ref.to_addr].add(ref.from_addr)
 
     for addr, hook_name, _exp_m, _exp_x, _note in hooks:
         meta = (hook_meta or {}).get(addr, {})
@@ -893,15 +933,18 @@ def check_hook_abi(
                     })
 
             # ABI push/pull pairing checks for DB/DP/P
-            local_ops = [op for op in ret_state.stack_ops
+            routine_ops = _routine_local_stack_ops(
+                ret_state.stack_ops, addr, callers_by_target.get(addr, set())
+            )
+            local_ops = [op for op in routine_ops
                          if op.opcode not in ('JSR', 'JSL', 'RTS', 'RTL', 'RTI')]
             if local_ops:
                 counts = {}
                 for op in local_ops:
                     counts[op.opcode] = counts.get(op.opcode, 0) + 1
-                # Count PHK alongside PHB for DBR balance (ignoring PHK : PER/PEA/PEI trampolines).
+                # Count PHK alongside PHB for DBR balance (ignoring caller prologue & PHK:PER).
                 bank_pushes, bank_pulls = _count_dbr_pushes_and_pulls(
-                    ret_state.stack_ops, getattr(tracker, 'rom_data', None)
+                    routine_ops, getattr(tracker, 'rom_data', None)
                 )
                 if bank_pushes != bank_pulls:
                     issues.append({
@@ -1397,14 +1440,23 @@ def check_phb_plb_pairing(
     """
     issues = []
 
+    callers_by_target: dict[int, set[int]] = defaultdict(set)
+    for ref in getattr(tracker, 'cross_refs', ()):
+        if ref.kind in ('jsl', 'jsr'):
+            callers_by_target[ref.to_addr].add(ref.from_addr)
+
     for routine_start, return_list in tracker.return_states.items():
+        caller_addrs = callers_by_target.get(routine_start, set())
         for ret_addr, ret_state in return_list:
             if not ret_state.stack_ops:
                 continue
 
-            # Count PHB + DBR-setting PHK vs PLB (ignoring PHK : PER/PEA/PEI trampolines)
+            local_ops = _routine_local_stack_ops(
+                ret_state.stack_ops, routine_start, caller_addrs
+            )
+            # Count PHB + DBR-setting PHK/PHA/PEA vs PLB (ignoring caller prologue & PHK:PER)
             phb_count, plb_count = _count_dbr_pushes_and_pulls(
-                ret_state.stack_ops, rom_data
+                local_ops, rom_data
             )
 
             if phb_count != plb_count:

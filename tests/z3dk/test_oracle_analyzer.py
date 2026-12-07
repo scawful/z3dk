@@ -130,6 +130,27 @@ def test_phb_phk_plb_missing_restore_plb_still_flagged() -> None:
     assert "PHB=2, PLB=1" in phb_issues[0]["message"]
 
 
+def test_callee_does_not_inherit_caller_phb_prologue_and_pha_plb_passes() -> None:
+    """Caller's unclosed PHB:PHK:PLB before JSL must not taint callee, and PHB:LDA#:PHA:PLB...PLB passes."""
+    # Caller at $008160: PHB (8B), PHK (4B), PLB (AB), JSL $008180 (22 80 81 00), PLB (AB), RTL (6B)
+    # Callee at $008180: PHB (8B), LDA #$7E (A9 7E), PHA (48), PLB (AB), PLB (AB), RTL (6B)
+    caller_addr = 0x008160
+    callee_addr = 0x008180
+    rom = _make_rom(
+        {
+            snes_to_pc(caller_addr, "lorom"): bytes.fromhex("8B 4B AB 22 80 81 00 AB 6B"),
+            snes_to_pc(callee_addr, "lorom"): bytes.fromhex("8B A9 7E 48 AB AB 6B"),
+        },
+        size=0x10000,
+    )
+    tracker = StateTracker(rom, "lorom")
+    tracker.analyze_from(caller_addr, RegisterState(m_flag=True, x_flag=True))
+
+    labels = {caller_addr: "CallerWithPrologue", callee_addr: "CalleeWithPhaPlb"}
+    phb_issues = check_phb_plb_pairing(rom, tracker, labels)
+    assert phb_issues == [], phb_issues
+
+
 def test_non_returning_exemptions_and_name_fallback_without_hooks_json() -> None:
     """Reset/JumpTableLocal/APU_SyncWait are exempt; real unverified hooks preserve fallback name."""
     # Infinite loop (BRA -2 = 80 FE) at each address so no return states are recorded.

@@ -10,6 +10,7 @@ add_library(z3lsp-lib STATIC
 	parser.cc
 	knowledge.cc
 	lsp_handlers.cc
+	hazard_diagnostics.cc
 )
 
 target_link_libraries(z3lsp-lib PUBLIC z3dk-core)

@@ -1,3 +1,5 @@
+#include <cctype>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -39,6 +41,7 @@ const char* kColorBold = "\033[1m";
       kSourceMap,
       kSymbolsWla,
       kSymbolsMlb,
+      kSymbolsJson,
       kLint,
       kHooks,
       kAnnotations,
@@ -55,6 +58,10 @@ struct CliOptions {
   std::vector<std::string> include_paths;
   std::vector<std::pair<std::string, std::string>> defines;
   std::vector<EmitTarget> emits;
+  bool use_stdin = false;
+  std::string stdin_name;
+  std::optional<size_t> rom_size;
+  bool blank_rom = false;
   int lint_m_width_bytes = 1;
   int lint_x_width_bytes = 1;
   bool lint_warn_unknown_width = true;
@@ -70,17 +77,24 @@ struct CliOptions {
 
 void PrintUsage(const char* name) {
   std::cout
-      << "Usage: " << name << " [options] <asm_file> [rom_file]\n"
+      << "Usage: " << name << " [options] <asm_file | -> [rom_file]\n"
+      << "       " << name << " --stdin [options] [rom_file]\n"
       << "       " << name << " init [project_name]\n\n"
       << "Options:\n"
+      << "  --stdin                  Read ASM source from standard input\n"
+      << "  --stdin-name=<name>      Virtual filename for --stdin diagnostics (default: <stdin>)\n"
+      << "  --blank-rom=<size>       Start from a zero-filled ROM buffer (e.g. 512K, 4M, 0x80000)\n"
+      << "  --rom-size=<size>        ROM size in bytes/KiB/MiB when creating or padding a ROM\n"
       << "  --config=<path>          Use z3dk.toml config file\n"
       << "  -I<path>, --include <p>  Add include search path\n"
       << "  -D<def>[=val], --define  Add define\n"
       << "  --symbols=<none|wla|nocash>\n"
       << "  --symbols-path=<file>    Override symbols output path\n"
+      << "  --emit-symbols-json=<p>  Emit structured symbols JSON to <p>\n"
       << "  --emit=<target>          Emit diagnostics/sourcemap/symbols outputs\n"
       << "                           Examples: --emit=diagnostics.json\n"
       << "                                     --emit=sourcemap.json\n"
+      << "                                     --emit=symbols.json\n"
       << "                                     --emit=symbols.mlb\n"
       << "                                     --emit=lint.json\n"
       << "                                     --emit=hooks.json\n"
@@ -95,6 +109,109 @@ void PrintUsage(const char* name) {
       << "  --no-summary             Disable CLI summary output\n"
       << "  --version                Show version\n"
       << "  --help                   Show this message\n";
+}
+
+bool ParseByteSize(const std::string& raw, size_t* size_out,
+                   std::string* error) {
+  constexpr uint64_t kMaxRomBytes = 16ull * 1024ull * 1024ull;
+  if (raw.empty()) {
+    if (error) {
+      *error = "ROM size is empty";
+    }
+    return false;
+  }
+
+  std::string text = raw;
+  bool is_hex = false;
+  if (text[0] == '$') {
+    is_hex = true;
+    text = text.substr(1);
+  } else if (text.size() >= 2 && text[0] == '0' &&
+             (text[1] == 'x' || text[1] == 'X')) {
+    is_hex = true;
+    text = text.substr(2);
+  }
+
+  if (text.empty()) {
+    if (error) {
+      *error = "Invalid ROM size: " + raw;
+    }
+    return false;
+  }
+
+  uint64_t value = 0;
+  uint64_t multiplier = 1;
+  if (is_hex) {
+    for (char c : text) {
+      if (!std::isxdigit(static_cast<unsigned char>(c))) {
+        if (error) {
+          *error = "Invalid ROM size: " + raw;
+        }
+        return false;
+      }
+      uint64_t digit = 0;
+      if (c >= '0' && c <= '9') {
+        digit = static_cast<uint64_t>(c - '0');
+      } else if (c >= 'a' && c <= 'f') {
+        digit = static_cast<uint64_t>(c - 'a' + 10);
+      } else {
+        digit = static_cast<uint64_t>(c - 'A' + 10);
+      }
+      if (value > (kMaxRomBytes - digit) / 16ull) {
+        if (error) {
+          *error = "ROM size out of range (max 16M): " + raw;
+        }
+        return false;
+      }
+      value = value * 16ull + digit;
+    }
+  } else {
+    size_t idx = 0;
+    while (idx < text.size() &&
+           std::isdigit(static_cast<unsigned char>(text[idx]))) {
+      uint64_t digit = static_cast<uint64_t>(text[idx] - '0');
+      if (value > (kMaxRomBytes - digit) / 10ull) {
+        if (error) {
+          *error = "ROM size out of range (max 16M): " + raw;
+        }
+        return false;
+      }
+      value = value * 10ull + digit;
+      ++idx;
+    }
+    if (idx == 0) {
+      if (error) {
+        *error = "Invalid ROM size: " + raw;
+      }
+      return false;
+    }
+    std::string suffix = text.substr(idx);
+    for (char& c : suffix) {
+      c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    if (suffix.empty() || suffix == "b") {
+      multiplier = 1ull;
+    } else if (suffix == "k" || suffix == "kb" || suffix == "kib") {
+      multiplier = 1024ull;
+    } else if (suffix == "m" || suffix == "mb" || suffix == "mib") {
+      multiplier = 1024ull * 1024ull;
+    } else {
+      if (error) {
+        *error = "Unknown ROM size unit in: " + raw;
+      }
+      return false;
+    }
+  }
+
+  if (value == 0 || value > kMaxRomBytes / multiplier) {
+    if (error) {
+      *error = "ROM size must be between 1 byte and 16M: " + raw;
+    }
+    return false;
+  }
+
+  *size_out = static_cast<size_t>(value * multiplier);
+  return true;
 }
 
 std::optional<std::pair<std::string, std::string>> ParseDefine(const std::string& text) {
@@ -135,6 +252,9 @@ std::optional<EmitTarget::Kind> ParseEmitKind(const std::string& kind,
     if (FileExtension(path) == ".mlb") {
       return EmitTarget::Kind::kSymbolsMlb;
     }
+    if (FileExtension(path) == ".json") {
+      return EmitTarget::Kind::kSymbolsJson;
+    }
     return EmitTarget::Kind::kSymbolsWla;
   }
   if (kind == "symbols-wla") {
@@ -143,9 +263,15 @@ std::optional<EmitTarget::Kind> ParseEmitKind(const std::string& kind,
   if (kind == "symbols-mlb") {
     return EmitTarget::Kind::kSymbolsMlb;
   }
+  if (kind == "symbols-json") {
+    return EmitTarget::Kind::kSymbolsJson;
+  }
   if (kind == "symbols-auto") {
     if (FileExtension(path) == ".mlb") {
       return EmitTarget::Kind::kSymbolsMlb;
+    }
+    if (FileExtension(path) == ".json") {
+      return EmitTarget::Kind::kSymbolsJson;
     }
     return EmitTarget::Kind::kSymbolsWla;
   }
@@ -201,6 +327,8 @@ bool ParseEmitTarget(const std::string& value, EmitTarget* target,
 
 bool ParseArgs(int argc, const char* argv[], CliOptions* options,
                std::string* error) {
+  std::vector<std::string> positional;
+  bool saw_stdin_dash = false;
   for (int i = 1; i < argc; ++i) {
     std::string arg(argv[i]);
     if (arg == "init") {
@@ -218,6 +346,95 @@ bool ParseArgs(int argc, const char* argv[], CliOptions* options,
       options->show_version = true;
       return true;
     }
+    if (arg == "--stdin") {
+      options->use_stdin = true;
+      continue;
+    }
+    if (arg == "-") {
+      if (saw_stdin_dash) {
+        if (error) {
+          *error = "Too many positional arguments";
+        }
+        return false;
+      }
+      saw_stdin_dash = true;
+      options->use_stdin = true;
+      continue;
+    }
+    if (arg.rfind("--stdin-name=", 0) == 0) {
+      options->stdin_name = arg.substr(std::string("--stdin-name=").size());
+      if (options->stdin_name.empty()) {
+        if (error) {
+          *error = "--stdin-name requires a non-empty name";
+        }
+        return false;
+      }
+      continue;
+    }
+    if (arg == "--stdin-name") {
+      if (i + 1 >= argc) {
+        if (error) {
+          *error = "--stdin-name requires a name";
+        }
+        return false;
+      }
+      options->stdin_name = argv[++i];
+      if (options->stdin_name.empty()) {
+        if (error) {
+          *error = "--stdin-name requires a non-empty name";
+        }
+        return false;
+      }
+      continue;
+    }
+    if (arg.rfind("--blank-rom=", 0) == 0) {
+      size_t parsed_size = 0;
+      if (!ParseByteSize(arg.substr(std::string("--blank-rom=").size()),
+                         &parsed_size, error)) {
+        return false;
+      }
+      options->rom_size = parsed_size;
+      options->blank_rom = true;
+      continue;
+    }
+    if (arg == "--blank-rom") {
+      if (i + 1 >= argc) {
+        if (error) {
+          *error = "--blank-rom requires a size";
+        }
+        return false;
+      }
+      size_t parsed_size = 0;
+      if (!ParseByteSize(argv[++i], &parsed_size, error)) {
+        return false;
+      }
+      options->rom_size = parsed_size;
+      options->blank_rom = true;
+      continue;
+    }
+    if (arg.rfind("--rom-size=", 0) == 0) {
+      size_t parsed_size = 0;
+      if (!ParseByteSize(arg.substr(std::string("--rom-size=").size()),
+                         &parsed_size, error)) {
+        return false;
+      }
+      options->rom_size = parsed_size;
+      continue;
+    }
+    if (arg == "--rom-size") {
+      if (i + 1 >= argc) {
+        if (error) {
+          *error = "--rom-size requires a size";
+        }
+        return false;
+      }
+      size_t parsed_size = 0;
+      if (!ParseByteSize(argv[++i], &parsed_size, error)) {
+        return false;
+      }
+      options->rom_size = parsed_size;
+      continue;
+    }
     if (arg.rfind("--config=", 0) == 0) {
       options->config_path = arg.substr(std::string("--config=").size());
       continue;
@@ -230,11 +447,60 @@ bool ParseArgs(int argc, const char* argv[], CliOptions* options,
       options->symbols_path = arg.substr(std::string("--symbols-path=").size());
       continue;
     }
+    if (arg.rfind("--emit-symbols-json=", 0) == 0) {
+      std::string out_path =
+          arg.substr(std::string("--emit-symbols-json=").size());
+      if (out_path.empty()) {
+        if (error) {
+          *error = "--emit-symbols-json requires a path";
+        }
+        return false;
+      }
+      options->emits.push_back(
+          EmitTarget{EmitTarget::Kind::kSymbolsJson, std::move(out_path)});
+      continue;
+    }
+    if (arg == "--emit-symbols-json") {
+      if (i + 1 >= argc) {
+        if (error) {
+          *error = "--emit-symbols-json requires a path";
+        }
+        return false;
+      }
+      std::string out_path = argv[++i];
+      if (out_path.empty()) {
+        if (error) {
+          *error = "--emit-symbols-json requires a path";
+        }
+        return false;
+      }
+      options->emits.push_back(
+          EmitTarget{EmitTarget::Kind::kSymbolsJson, std::move(out_path)});
+      continue;
+    }
     if (arg.rfind("--emit=", 0) == 0) {
       EmitTarget target;
       std::string emit_error;
       if (!ParseEmitTarget(arg.substr(std::string("--emit=").size()), &target,
                            &emit_error)) {
+        if (error) {
+          *error = emit_error;
+        }
+        return false;
+      }
+      options->emits.push_back(target);
+      continue;
+    }
+    if (arg == "--emit") {
+      if (i + 1 >= argc) {
+        if (error) {
+          *error = "--emit requires a target";
+        }
+        return false;
+      }
+      EmitTarget target;
+      std::string emit_error;
+      if (!ParseEmitTarget(argv[++i], &target, &emit_error)) {
         if (error) {
           *error = emit_error;
         }
@@ -285,35 +551,35 @@ bool ParseArgs(int argc, const char* argv[], CliOptions* options,
       options->show_summary = false;
       continue;
     }
-    if (arg.rfind("-I", 0) == 0) {
-      options->include_paths.push_back(arg.substr(2));
-      continue;
-    }
-    if (arg == "--include") {
+    if (arg == "-I" || arg == "--include") {
       if (i + 1 >= argc) {
         if (error) {
-          *error = "--include requires a path";
+          *error = arg + " requires a path";
         }
         return false;
       }
       options->include_paths.push_back(argv[++i]);
       continue;
     }
-    if (arg.rfind("-D", 0) == 0) {
-      auto def = ParseDefine(arg.substr(2));
+    if (arg.rfind("-I", 0) == 0) {
+      options->include_paths.push_back(arg.substr(2));
+      continue;
+    }
+    if (arg == "-D" || arg == "--define") {
+      if (i + 1 >= argc) {
+        if (error) {
+          *error = arg + " requires a value";
+        }
+        return false;
+      }
+      auto def = ParseDefine(argv[++i]);
       if (def.has_value()) {
         options->defines.push_back(*def);
       }
       continue;
     }
-    if (arg == "--define") {
-      if (i + 1 >= argc) {
-        if (error) {
-          *error = "--define requires a value";
-        }
-        return false;
-      }
-      auto def = ParseDefine(argv[++i]);
+    if (arg.rfind("-D", 0) == 0) {
+      auto def = ParseDefine(arg.substr(2));
       if (def.has_value()) {
         options->defines.push_back(*def);
       }
@@ -327,11 +593,26 @@ bool ParseArgs(int argc, const char* argv[], CliOptions* options,
       return false;
     }
 
-    if (options->asm_path.empty()) {
-      options->asm_path = arg;
-    } else if (options->rom_path.empty()) {
-      options->rom_path = arg;
-    } else {
+    positional.push_back(std::move(arg));
+  }
+
+  if (options->use_stdin) {
+    if (positional.size() == 1) {
+      options->rom_path = positional[0];
+    } else if (positional.size() > 1) {
+      if (error) {
+        *error = "Too many positional arguments when reading from stdin";
+      }
+      return false;
+    }
+  } else {
+    if (positional.size() >= 1) {
+      options->asm_path = positional[0];
+    }
+    if (positional.size() >= 2) {
+      options->rom_path = positional[1];
+    }
+    if (positional.size() > 2) {
       if (error) {
         *error = "Too many positional arguments";
       }
@@ -382,6 +663,9 @@ std::string DefaultSymbolsPath(const CliOptions& options) {
   if (!options.rom_path.empty()) {
     fs::path path(options.rom_path);
     return path.replace_extension(".sym").string();
+  }
+  if (options.use_stdin) {
+    return "stdin.sym";
   }
   fs::path path(options.asm_path);
   return path.replace_extension(".sym").string();
@@ -580,7 +864,7 @@ int main(int argc, const char* argv[]) {
     }
   }
 
-  if (options.asm_path.empty()) {
+  if (options.asm_path.empty() && !options.use_stdin) {
     std::cerr << "Missing asm_file argument\n";
     PrintUsage(argv[0]);
     return 1;
@@ -591,12 +875,29 @@ int main(int argc, const char* argv[]) {
     return 1;
   }
 
-  fs::path asm_path = fs::absolute(options.asm_path);
-  if (!fs::exists(asm_path)) {
-    std::cerr << "ASM file not found: " << asm_path.string() << "\n";
-    return 1;
+  fs::path asm_path;
+  fs::path asm_dir;
+  std::optional<std::string> stdin_contents;
+  if (options.use_stdin) {
+    std::string virtual_name =
+        options.stdin_name.empty() ? "<stdin>" : options.stdin_name;
+    fs::path virtual_path(virtual_name);
+    if (virtual_path.is_absolute()) {
+      asm_path = virtual_path.lexically_normal();
+    } else {
+      asm_path = (fs::current_path() / virtual_path).lexically_normal();
+    }
+    asm_dir = asm_path.parent_path();
+    stdin_contents.emplace(std::istreambuf_iterator<char>(std::cin),
+                           std::istreambuf_iterator<char>());
+  } else {
+    asm_path = fs::absolute(options.asm_path);
+    if (!fs::exists(asm_path)) {
+      std::cerr << "ASM file not found: " << asm_path.string() << "\n";
+      return 1;
+    }
+    asm_dir = asm_path.parent_path();
   }
-  fs::path asm_dir = asm_path.parent_path();
 
   std::string config_path = options.config_path;
   if (config_path.empty()) {
@@ -678,13 +979,18 @@ int main(int argc, const char* argv[]) {
   }
 
   std::vector<uint8_t> rom_data;
-  if (!options.rom_path.empty()) {
-    if (fs::exists(options.rom_path)) {
-      if (!ReadFile(options.rom_path, &rom_data, &error)) {
-        std::cerr << error << "\n";
-        return 1;
-      }
+  if (options.blank_rom && options.rom_size.has_value()) {
+    rom_data.assign(*options.rom_size, 0);
+  } else if (!options.rom_path.empty() && fs::exists(options.rom_path)) {
+    if (!ReadFile(options.rom_path, &rom_data, &error)) {
+      std::cerr << error << "\n";
+      return 1;
     }
+    if (options.rom_size.has_value() && rom_data.size() < *options.rom_size) {
+      rom_data.resize(*options.rom_size, 0);
+    }
+  } else if (options.rom_size.has_value()) {
+    rom_data.assign(*options.rom_size, 0);
   } else if (config.rom_size.has_value()) {
     rom_data.resize(static_cast<size_t>(*config.rom_size), 0);
   }
@@ -696,6 +1002,12 @@ int main(int argc, const char* argv[]) {
   assemble_options.rom_data = std::move(rom_data);
   assemble_options.include_paths = std::move(include_paths);
   assemble_options.defines = std::move(defines);
+  if (stdin_contents.has_value()) {
+    z3dk::MemoryFile mem_file;
+    mem_file.path = asm_path.string();
+    mem_file.contents = std::move(*stdin_contents);
+    assemble_options.memory_files.push_back(std::move(mem_file));
+  }
   fs::path exe_dir = fs::absolute(argv[0]).parent_path();
   fs::path default_std_includes = exe_dir / "stdincludes.txt";
   if (fs::exists(default_std_includes)) {
@@ -826,6 +1138,9 @@ int main(int argc, const char* argv[]) {
         break;
       case EmitTarget::Kind::kSymbolsMlb:
         contents = z3dk::SymbolsToMlb(result.labels);
+        break;
+      case EmitTarget::Kind::kSymbolsJson:
+        contents = z3dk::SymbolsToJson(result);
         break;
       case EmitTarget::Kind::kLint: {
         if (!lint_result.has_value()) {

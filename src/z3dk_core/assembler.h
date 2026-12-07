@@ -51,9 +51,22 @@ struct SourceMapEntry {
   int line = 0;
 };
 
+enum class SpanKind {
+  kData = 0,
+  kCode = 1,
+};
+
+struct RomSpan {
+  int pc_offset = 0;
+  uint32_t snes_offset = 0;
+  int num_bytes = 0;
+  SpanKind kind = SpanKind::kData;
+};
+
 struct SourceMap {
   std::vector<SourceFile> files;
   std::vector<SourceMapEntry> entries;
+  std::vector<RomSpan> spans;
 };
 
 struct MemoryFile {

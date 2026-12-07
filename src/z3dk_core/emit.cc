@@ -10,7 +10,10 @@
 #include <sstream>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
+
+#include "interface-lib.h"
 
 namespace z3dk {
 namespace {
@@ -27,6 +30,7 @@ struct HookDirective {
   std::optional<int> expected_x;
   std::optional<int> expected_exit_m;
   std::optional<int> expected_exit_x;
+  std::optional<int> protected_size;
   std::optional<bool> skip_abi;
 };
 
@@ -196,6 +200,8 @@ HookDirective ParseHookDirective(std::string_view line) {
       directive.expected_exit_m = ParseInt(value);
     } else if (key == "expected_exit_x") {
       directive.expected_exit_x = ParseInt(value);
+    } else if (key == "protected_size") {
+      directive.protected_size = ParseInt(value);
     } else if (key == "skip_abi") {
       directive.skip_abi = ParseBool(value);
     }
@@ -720,6 +726,7 @@ void ScanOrgAnnotations(const std::vector<std::string>& lines, int org_index,
       if (found.expected_exit_m) directive->expected_exit_m = found.expected_exit_m;
       if (found.expected_exit_x) directive->expected_exit_x = found.expected_exit_x;
       if (found.skip_abi) directive->skip_abi = found.skip_abi;
+      if (found.protected_size) directive->protected_size = found.protected_size;
     }
     std::smatch match;
     if (std::regex_search(line, match, kAbi)) {
@@ -785,9 +792,91 @@ struct HookRecord {
   std::optional<int> expected_x;
   std::optional<int> expected_exit_m;
   std::optional<int> expected_exit_x;
+  std::optional<int> protected_size;
 };
 
 }  // namespace
+
+std::vector<HookContract> ExtractHookContracts(const AssembleResult& result) {
+  std::vector<HookContract> contracts;
+
+  std::unordered_map<int, std::vector<SourceMapEntry>> entries_by_file;
+  for (const auto& entry : result.source_map.entries) {
+    entries_by_file[entry.file_id].push_back(entry);
+  }
+  for (auto& kv : entries_by_file) {
+    std::sort(kv.second.begin(), kv.second.end(),
+              [](const SourceMapEntry& a, const SourceMapEntry& b) {
+                if (a.line != b.line) {
+                  return a.line < b.line;
+                }
+                return a.address < b.address;
+              });
+  }
+
+  for (const auto& file : result.source_map.files) {
+    std::ifstream in(file.path);
+    if (!in.is_open()) {
+      continue;
+    }
+    std::vector<std::string> lines;
+    std::string line;
+    while (std::getline(in, line)) {
+      lines.push_back(line);
+    }
+
+    auto entries_it = entries_by_file.find(file.id);
+    for (size_t i = 0; i < lines.size(); ++i) {
+      HookDirective directive = ParseHookDirective(lines[i]);
+      if (!directive.present) {
+        continue;
+      }
+
+      std::optional<uint32_t> resolved_addr = ParseOrgAddress(lines[i]);
+      if (!resolved_addr.has_value()) {
+        // Check a few following lines for an `org $XXXXXX` right below a comment-only `@hook`.
+        const size_t max_lookahead = std::min(lines.size(), i + 8);
+        for (size_t j = i + 1; j < max_lookahead; ++j) {
+          std::string trimmed = Trim(lines[j]);
+          if (trimmed.empty() || trimmed[0] == ';') {
+            continue;
+          }
+          resolved_addr = ParseOrgAddress(trimmed);
+          break;
+        }
+      }
+      if (!resolved_addr.has_value() && entries_it != entries_by_file.end()) {
+        int line_num = static_cast<int>(i + 1);
+        for (const auto& entry : entries_it->second) {
+          if (entry.line >= line_num) {
+            resolved_addr = entry.address;
+            break;
+          }
+        }
+      }
+      if (!resolved_addr.has_value()) {
+        continue;
+      }
+
+      HookContract contract;
+      contract.address = *resolved_addr;
+      contract.name = !directive.name.empty() ? directive.name : directive.target;
+      contract.filename = file.path;
+      contract.line = static_cast<int>(i + 1);
+      if (directive.protected_size.has_value() && *directive.protected_size > 0) {
+        contract.protected_size = *directive.protected_size;
+      }
+      contract.expected_m = directive.expected_m;
+      contract.expected_x = directive.expected_x;
+      contract.expected_exit_m = directive.expected_exit_m;
+      contract.expected_exit_x = directive.expected_exit_x;
+      contract.skip_abi = directive.skip_abi;
+      contracts.push_back(std::move(contract));
+    }
+  }
+
+  return contracts;
+}
 
 // One hook per org: a written block is split wherever a source line is the
 // first write after an org. Kind and target come from the first statement
@@ -1061,6 +1150,7 @@ std::string HooksToJson(const AssembleResult& result,
         rec.module = directive.module;
       }
       rec.note = directive.note;
+      rec.protected_size = directive.protected_size;
       records.push_back(std::move(rec));
     }
   }
@@ -1118,6 +1208,9 @@ std::string HooksToJson(const AssembleResult& result,
     if (!rec.module.empty()) {
       out << ",\"module\":\"" << EscapeJson(rec.module) << "\"";
     }
+    if (rec.protected_size.has_value()) {
+      out << ",\"protected_size\":" << *rec.protected_size;
+    }
     if (!rec.note.empty()) {
       out << ",\"note\":\"" << EscapeJson(rec.note) << "\"";
     }
@@ -1162,6 +1255,82 @@ std::string SourceMapToJson(const SourceMap& map) {
   }
   out << "]";
 
+  auto append_hex6 = [&](uint32_t value) {
+    out << "\"0x" << std::hex << std::uppercase;
+    out.width(6);
+    out.fill('0');
+    out << value;
+    out << std::dec << "\"";
+  };
+
+  out << ",\"spans\":[";
+  first = true;
+  for (const auto& span : map.spans) {
+    if (span.num_bytes <= 0) {
+      continue;
+    }
+    if (!first) {
+      out << ',';
+    }
+    uint32_t start = span.snes_offset;
+    uint32_t end = start + static_cast<uint32_t>(span.num_bytes);
+    out << "{\"start\":";
+    append_hex6(start);
+    out << ",\"end\":";
+    append_hex6(end);
+    out << ",\"pc_start\":";
+    append_hex6(static_cast<uint32_t>(span.pc_offset));
+    out << ",\"size\":" << span.num_bytes
+        << ",\"kind\":\""
+        << (span.kind == SpanKind::kCode ? "code" : "data") << "\"}";
+    first = false;
+  }
+  out << "]";
+
+  out << ",\"code_ranges\":[";
+  first = true;
+  for (const auto& span : map.spans) {
+    if (span.num_bytes <= 0 || span.kind != SpanKind::kCode) {
+      continue;
+    }
+    if (!first) {
+      out << ',';
+    }
+    uint32_t start = span.snes_offset;
+    uint32_t end = start + static_cast<uint32_t>(span.num_bytes);
+    out << "{\"start\":";
+    append_hex6(start);
+    out << ",\"end\":";
+    append_hex6(end);
+    out << ",\"pc_start\":";
+    append_hex6(static_cast<uint32_t>(span.pc_offset));
+    out << ",\"size\":" << span.num_bytes << "}";
+    first = false;
+  }
+  out << "]";
+
+  out << ",\"data_ranges\":[";
+  first = true;
+  for (const auto& span : map.spans) {
+    if (span.num_bytes <= 0 || span.kind != SpanKind::kData) {
+      continue;
+    }
+    if (!first) {
+      out << ',';
+    }
+    uint32_t start = span.snes_offset;
+    uint32_t end = start + static_cast<uint32_t>(span.num_bytes);
+    out << "{\"start\":";
+    append_hex6(start);
+    out << ",\"end\":";
+    append_hex6(end);
+    out << ",\"pc_start\":";
+    append_hex6(static_cast<uint32_t>(span.pc_offset));
+    out << ",\"size\":" << span.num_bytes << "}";
+    first = false;
+  }
+  out << "]";
+
   out << "}";
   return out.str();
 }
@@ -1180,6 +1349,212 @@ std::string SymbolsToMlb(const std::vector<Label>& labels) {
     out << "PRG:" << std::hex << std::uppercase << label.address << std::dec
         << ":" << label.name << "\n";
   }
+  return out.str();
+}
+
+namespace {
+
+const char* MapperName(int mapper_value) {
+  switch (static_cast<mappertype>(mapper_value)) {
+    case lorom:
+      return "lorom";
+    case hirom:
+      return "hirom";
+    case sa1rom:
+      return "sa1rom";
+    case bigsa1rom:
+      return "bigsa1rom";
+    case sfxrom:
+      return "sfxrom";
+    case exlorom:
+      return "exlorom";
+    case exhirom:
+      return "exhirom";
+    case norom:
+      return "norom";
+    default:
+      return "unknown";
+  }
+}
+
+std::optional<uint32_t> SnesToPcForMapper(uint32_t addr, int mapper_value) {
+  if (addr > 0xFFFFFFu) {
+    return std::nullopt;
+  }
+  switch (static_cast<mappertype>(mapper_value)) {
+    case lorom:
+      if ((addr & 0xFE0000u) == 0x7E0000u ||
+          (addr & 0x408000u) == 0x000000u ||
+          (addr & 0x708000u) == 0x700000u) {
+        return std::nullopt;
+      }
+      return ((addr & 0x7F0000u) >> 1) | (addr & 0x7FFFu);
+    case hirom:
+      if ((addr & 0xFE0000u) == 0x7E0000u ||
+          (addr & 0x408000u) == 0x000000u) {
+        return std::nullopt;
+      }
+      return addr & 0x3FFFFFu;
+    case exlorom: {
+      if ((addr & 0xF00000u) == 0x700000u ||
+          (addr & 0x408000u) == 0x000000u) {
+        return std::nullopt;
+      }
+      uint32_t pc = ((addr & 0x7F0000u) >> 1) | (addr & 0x7FFFu);
+      if ((addr & 0x800000u) == 0u) {
+        pc += 0x400000u;
+      }
+      return pc;
+    }
+    case exhirom:
+      if ((addr & 0xFE0000u) == 0x7E0000u ||
+          (addr & 0x408000u) == 0x000000u) {
+        return std::nullopt;
+      }
+      if ((addr & 0x800000u) == 0u) {
+        return (addr & 0x3FFFFFu) | 0x400000u;
+      }
+      return addr & 0x3FFFFFu;
+    case sfxrom:
+      if ((addr & 0x600000u) == 0x600000u ||
+          (addr & 0x408000u) == 0x000000u ||
+          (addr & 0x800000u) == 0x800000u) {
+        return std::nullopt;
+      }
+      if ((addr & 0x400000u) != 0u) {
+        return addr & 0x3FFFFFu;
+      }
+      return ((addr & 0x7F0000u) >> 1) | (addr & 0x7FFFu);
+    case sa1rom: {
+      constexpr int kDefaultSa1Banks[8] = {
+          0 << 20, 1 << 20, -1, -1, 2 << 20, 3 << 20, -1, -1};
+      if ((addr & 0x408000u) == 0x008000u) {
+        int bank_base = kDefaultSa1Banks[(addr & 0xE00000u) >> 21];
+        if (bank_base < 0) {
+          return std::nullopt;
+        }
+        return static_cast<uint32_t>(bank_base) | ((addr & 0x1F0000u) >> 1) |
+               (addr & 0x007FFFu);
+      }
+      if ((addr & 0xC00000u) == 0xC00000u) {
+        int idx = static_cast<int>(((addr & 0x100000u) >> 20) |
+                                   ((addr & 0x200000u) >> 19));
+        int bank_base = kDefaultSa1Banks[idx];
+        if (bank_base < 0) {
+          return std::nullopt;
+        }
+        return static_cast<uint32_t>(bank_base) | (addr & 0x0FFFFFu);
+      }
+      return std::nullopt;
+    }
+    case bigsa1rom:
+      if ((addr & 0xC00000u) == 0xC00000u) {
+        return (addr & 0x3FFFFFu) | 0x400000u;
+      }
+      if ((addr & 0xC00000u) == 0x000000u ||
+          (addr & 0xC00000u) == 0x800000u) {
+        if ((addr & 0x008000u) == 0u) {
+          return std::nullopt;
+        }
+        return ((addr & 0x800000u) >> 2) | ((addr & 0x3F0000u) >> 1) |
+               (addr & 0x7FFFu);
+      }
+      return std::nullopt;
+    case norom:
+      return addr;
+    default:
+      return std::nullopt;
+  }
+}
+
+void AppendHexWidth(std::ostringstream* out, uint32_t value, int width) {
+  *out << std::hex << std::uppercase;
+  out->width(width);
+  out->fill('0');
+  *out << value;
+  *out << std::dec;
+}
+
+void AppendSymbolFields(std::ostringstream* out, const Label& label,
+                        int mapper_value) {
+  *out << "\"address\":\"0x";
+  AppendHexWidth(out, label.address, 6);
+  *out << "\",\"snes\":\"$";
+  AppendHexWidth(out, (label.address >> 16) & 0xFFu, 2);
+  *out << ":";
+  AppendHexWidth(out, label.address & 0xFFFFu, 4);
+  *out << "\",\"pc\":";
+  auto pc = SnesToPcForMapper(label.address, mapper_value);
+  if (pc.has_value()) {
+    *out << "\"0x";
+    AppendHexWidth(out, *pc, 6);
+    *out << "\"";
+  } else {
+    *out << "null";
+  }
+  *out << ",\"used\":" << (label.used ? "true" : "false");
+}
+
+}  // namespace
+
+std::string SymbolsToJson(const AssembleResult& result) {
+  std::vector<Label> by_addr;
+  by_addr.reserve(result.labels.size());
+  for (const auto& label : result.labels) {
+    if (!label.name.empty()) {
+      by_addr.push_back(label);
+    }
+  }
+  std::sort(by_addr.begin(), by_addr.end(), [](const Label& a, const Label& b) {
+    if (a.address != b.address) {
+      return a.address < b.address;
+    }
+    return a.name < b.name;
+  });
+
+  std::vector<Label> by_name = by_addr;
+  std::sort(by_name.begin(), by_name.end(), [](const Label& a, const Label& b) {
+    if (a.name != b.name) {
+      return a.name < b.name;
+    }
+    return a.address < b.address;
+  });
+
+  std::ostringstream out;
+  out << "{\"version\":1,\"mapper\":\"" << MapperName(result.mapper) << "\"";
+
+  out << ",\"symbols\":[";
+  bool first = true;
+  for (const auto& label : by_addr) {
+    if (!first) {
+      out << ',';
+    }
+    first = false;
+    out << "{\"name\":\"" << EscapeJson(label.name) << "\",";
+    AppendSymbolFields(&out, label, result.mapper);
+    out << "}";
+  }
+  out << "]";
+
+  out << ",\"by_name\":{";
+  first = true;
+  std::unordered_set<std::string> emitted_names;
+  emitted_names.reserve(by_name.size());
+  for (const auto& label : by_name) {
+    if (!emitted_names.insert(label.name).second) {
+      continue;
+    }
+    if (!first) {
+      out << ',';
+    }
+    first = false;
+    out << "\"" << EscapeJson(label.name) << "\":{";
+    AppendSymbolFields(&out, label, result.mapper);
+    out << "}";
+  }
+  out << "}";
+
+  out << "}";
   return out.str();
 }
 

@@ -298,7 +298,7 @@ void tsb_trb(insn_context& ctx) {
 	else opcode2(ctx, base + 0x0c, the_num);
 }
 
-template<int opc, int width = 1>
+template<int opc, int width = 1, bool allow_bare_word_literal = false>
 void branch(insn_context& ctx) {
 	using K = addr_kind;
 	auto parsed = parse_addr_kind<K::abs>(ctx);
@@ -314,16 +314,24 @@ void branch(insn_context& ctx) {
 		}
 		if(target_is_abs) {
 			// cast delta to signed 16-bit, this makes it possible to handle bank-border-wrapping automatically
-			int16_t delta = num - (snespos + width + 1);
+			int64_t full_delta = num - (snespos + width + 1);
+			int16_t delta = (int16_t)full_delta;
 			if((num & ~0xffff) != (snespos & ~0xffff)) {
 				// todo: should throw error "can't branch to different bank"
-				asar_throw_error(2, error_type_block, error_id_relative_branch_out_of_bounds, dec(delta).data());
+				asar_throw_error(2, error_type_block, error_id_relative_branch_out_of_bounds, dec(full_delta).data());
 			}
 			if(width==1 && (delta < -128 || delta > 127)) {
 				asar_throw_error(2, error_type_block, error_id_relative_branch_out_of_bounds, dec(delta).data());
 			}
 			num = delta;
 		} else {
+			// Reject bare multi-byte literal addresses (e.g. `BNE $06ED9F`, `BRA $123456`,
+			// `BRL $ED9F`, `BNE $0000`) instead of treating them as raw relative offsets or
+			// silently truncating/mis-encoding them. Explicit `.a`/`.r` modifiers and 8-bit
+			// raw offsets (`BNE $02`) remain allowed, as does `PER $0000`.
+			if(!allow_bare_word_literal && ctx.modifier == 0 && getlen(parsed.arg) >= 2) {
+				asar_throw_error(2, error_type_block, error_id_branch_literal_address, parsed.arg.data());
+			}
 			if(num & ~(width==2 ? 0xffff : 0xff)) {
 				asar_throw_error(2, error_type_block, error_id_relative_branch_out_of_bounds, dec(num).data());
 			}
@@ -558,7 +566,7 @@ assocarr<void(*)(insn_context&)> mnemonics = {
 	{ "mvn", mvn_mvp<0x54> },
 	{ "mvp", mvn_mvp<0x44> },
 	{ "jsl", oneoff<0x22, addr_kind::abs, 3> },
-	{ "per", branch<0x62, 2> },
+	{ "per", branch<0x62, 2, true> },
 	{ "stz", stz },
 	{ "jmp", jmp_jsr_jml<'P'> },
 	{ "jsr", jmp_jsr_jml<'R'> },

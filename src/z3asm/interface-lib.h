@@ -66,6 +66,18 @@ struct writtenblockdata {
 	int numbytes;
 };
 
+enum z3dk_span_kind {
+	z3dk_span_data = 0,
+	z3dk_span_code = 1
+};
+
+struct z3dk_rom_span {
+	int pcoffset;
+	int snesoffset;
+	int numbytes;
+	int kind;
+};
+
 struct patchparams {
 	// The size of this struct. Set to (int)sizeof(patchparams).
 	int structsize;
@@ -206,6 +218,12 @@ double asar_math(const char * math_, const char ** error);
  * asar_patch().
  */
 const struct writtenblockdata * asar_getwrittenblocks(int * count);
+
+/* Get a list of non-overlapping ROM spans tagged as code (65816 instructions)
+ * or data (db/dw/dl/dd, incbin, fill/pad, RATS tags, non-65816 blocks)
+ * recorded during pass 2.
+ */
+const struct z3dk_rom_span * z3dk_getromspans(int * count);
 
 /* Get the mapper currently used by Asar.
  */

@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <map>
 #include "asar.h"
 #include "crc32.h"
 
@@ -21,6 +22,138 @@ int last_writtenblock_ind = 0;
 autoarray<writtenblockdata> cleared_rats_tag_blocks;
 std::vector<writtenblockdata> found_rats_tags;
 bool found_rats_tags_initialized;
+
+namespace {
+
+struct RomSpanInternal {
+	int pc_end;
+	int snes_start;
+	int kind; // 0 = data, 1 = code
+};
+
+std::map<int, RomSpanInternal> rom_span_map;
+bool rom_span_last_valid = false;
+std::map<int, RomSpanInternal>::iterator rom_span_last_it;
+autoarray<z3dk_rom_span> rom_spans_cache;
+bool rom_spans_dirty = true;
+
+} // namespace
+
+void reset_rom_spans()
+{
+	rom_span_map.clear();
+	rom_span_last_valid = false;
+	rom_spans_cache.reset();
+	rom_spans_dirty = true;
+}
+
+void record_rom_span(int pcoffset, int snesoffset, int numbytes, bool is_code)
+{
+	if (pcoffset < 0 || numbytes <= 0) return;
+	const int kind = is_code ? 1 : 0;
+	const int pc_start = pcoffset;
+	const int pc_end = pcoffset + numbytes;
+	const int snes_start = snesoffset & 0xFFFFFF;
+	rom_spans_dirty = true;
+
+	// Fast path: sequential write extending the most recently touched span
+	// within the same bank and with no overlap into the next span.
+	if (rom_span_last_valid) {
+		const int prev_pc_start = rom_span_last_it->first;
+		auto& prev = rom_span_last_it->second;
+		const int prev_len = prev.pc_end - prev_pc_start;
+		if (prev.pc_end == pc_start &&
+			prev.kind == kind &&
+			(prev.snes_start & 0xFF0000) == (snes_start & 0xFF0000) &&
+			(prev.snes_start + prev_len) == snes_start) {
+			auto next_it = std::next(rom_span_last_it);
+			if (next_it == rom_span_map.end() || next_it->first > pc_end) {
+				prev.pc_end = pc_end;
+				return;
+			}
+		}
+	}
+
+	auto it = rom_span_map.upper_bound(pc_start);
+	if (it != rom_span_map.begin()) {
+		auto prev = std::prev(it);
+		if (prev->second.pc_end > pc_start) {
+			const int old_start = prev->first;
+			const int old_end = prev->second.pc_end;
+			const int old_snes = prev->second.snes_start;
+			const int old_kind = prev->second.kind;
+			if (old_start < pc_start) {
+				prev->second.pc_end = pc_start;
+			} else {
+				it = rom_span_map.erase(prev);
+			}
+			if (old_end > pc_end) {
+				const int tail_snes = old_snes + (pc_end - old_start);
+				it = rom_span_map.emplace_hint(it, pc_end, RomSpanInternal{old_end, tail_snes, old_kind});
+			}
+		}
+	}
+
+	while (it != rom_span_map.end() && it->first < pc_end) {
+		if (it->second.pc_end <= pc_end) {
+			it = rom_span_map.erase(it);
+		} else {
+			const int tail_end = it->second.pc_end;
+			const int tail_snes = it->second.snes_start + (pc_end - it->first);
+			const int tail_kind = it->second.kind;
+			it = rom_span_map.erase(it);
+			it = rom_span_map.emplace_hint(it, pc_end, RomSpanInternal{tail_end, tail_snes, tail_kind});
+			break;
+		}
+	}
+
+	auto inserted = rom_span_map.emplace_hint(it, pc_start, RomSpanInternal{pc_end, snes_start, kind});
+
+	if (inserted != rom_span_map.begin()) {
+		auto prev = std::prev(inserted);
+		const int prev_len = prev->second.pc_end - prev->first;
+		if (prev->second.pc_end == inserted->first &&
+			prev->second.kind == inserted->second.kind &&
+			(prev->second.snes_start & 0xFF0000) == (inserted->second.snes_start & 0xFF0000) &&
+			(prev->second.snes_start + prev_len) == inserted->second.snes_start) {
+			prev->second.pc_end = inserted->second.pc_end;
+			rom_span_map.erase(inserted);
+			inserted = prev;
+		}
+	}
+
+	auto next = std::next(inserted);
+	if (next != rom_span_map.end()) {
+		const int cur_len = inserted->second.pc_end - inserted->first;
+		if (inserted->second.pc_end == next->first &&
+			inserted->second.kind == next->second.kind &&
+			(inserted->second.snes_start & 0xFF0000) == (next->second.snes_start & 0xFF0000) &&
+			(inserted->second.snes_start + cur_len) == next->second.snes_start) {
+			inserted->second.pc_end = next->second.pc_end;
+			rom_span_map.erase(next);
+		}
+	}
+
+	rom_span_last_it = inserted;
+	rom_span_last_valid = true;
+}
+
+const autoarray<z3dk_rom_span>& get_rom_spans()
+{
+	if (rom_spans_dirty) {
+		rom_spans_cache.reset();
+		for (const auto& entry : rom_span_map) {
+			z3dk_rom_span span;
+			span.pcoffset = entry.first;
+			span.snesoffset = entry.second.snes_start;
+			span.numbytes = entry.second.pc_end - entry.first;
+			span.kind = entry.second.kind;
+			rom_spans_cache.append(span);
+		}
+		rom_spans_dirty = false;
+	}
+	return rom_spans_cache;
+}
 
 // RPG Hacker: Uses binary search to find the insert position of our ROM write
 static int findromwritepos(int snesoffset, int searchstartpos, int searchendpos)

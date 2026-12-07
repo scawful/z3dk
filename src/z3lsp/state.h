@@ -21,6 +21,7 @@ struct DocumentState {
   std::string text;
   int version = 0;
   std::vector<z3dk::Diagnostic> diagnostics;
+  std::vector<z3dk::Diagnostic> base_diagnostics;
   std::vector<z3dk::Label> labels;
   std::vector<z3dk::Define> defines;
 

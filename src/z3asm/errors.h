@@ -33,6 +33,7 @@
 	ERR(invalid_version_number, "Invalid version number.") \
 	ERR(asar_too_old, "This version of Asar is too old for this patch.") \
 	ERR(relative_branch_out_of_bounds, "Relative branch out of bounds. (Distance is %s).") \
+	ERR(branch_literal_address, "Relative branch cannot take literal address '%s' without a label or explicit .a/.r modifier.") \
 	ERR(snes_address_doesnt_map_to_rom, "SNES address %s doesn't map to ROM.") \
 	ERR(snes_address_out_of_bounds, "SNES address %s out of bounds.") \
 	ERR(invalid_tcall, "Invalid tcall.") \

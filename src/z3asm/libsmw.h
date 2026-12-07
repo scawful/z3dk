@@ -39,9 +39,20 @@ struct writtenblockdata {
 	int numbytes;
 };
 
+struct z3dk_rom_span {
+	int pcoffset;
+	int snesoffset;
+	int numbytes;
+	int kind; // 0 = data, 1 = code
+};
+
 extern autoarray<writtenblockdata> writtenblocks;
 extern std::vector<writtenblockdata> found_rats_tags;
 extern bool found_rats_tags_initialized;
+
+void reset_rom_spans();
+void record_rom_span(int pcoffset, int snesoffset, int numbytes, bool is_code);
+const autoarray<z3dk_rom_span>& get_rom_spans();
 
 inline int snestopc(int addr)
 {

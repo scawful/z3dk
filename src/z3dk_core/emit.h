@@ -32,6 +32,7 @@ std::string HooksToJson(const AssembleResult& result, const std::string& rom_pat
 std::string AnnotationsToJson(const AssembleResult& result);
 std::string SourceMapToJson(const SourceMap& map);
 std::string SymbolsToMlb(const std::vector<Label>& labels);
+std::string SymbolsToJson(const AssembleResult& result);
 
 bool WriteTextFile(const std::string& path, std::string_view contents,
                    std::string* error);

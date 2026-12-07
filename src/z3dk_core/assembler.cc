@@ -119,16 +119,23 @@ AssembleResult Assembler::Assemble(const AssembleOptions& options) const {
           ss << "!" << reg.name << " = $" << std::hex << std::uppercase << reg.address << "\n";
       }
       
-      // Read the main patch file
-      std::ifstream f(options.patch_path);
-      if (f.is_open()) {
-          std::string content((std::istreambuf_iterator<char>(f)),
-                              std::istreambuf_iterator<char>());
-          
-          MemoryFile mf;
-          mf.path = options.patch_path;
-          mf.contents = ss.str() + "\n" + content;
-          memory_files.push_back(std::move(mf));
+      auto existing = std::find_if(
+          memory_files.begin(), memory_files.end(),
+          [&](const MemoryFile& mf) { return mf.path == options.patch_path; });
+      if (existing != memory_files.end()) {
+          existing->contents = ss.str() + "\n" + existing->contents;
+      } else {
+          // Read the main patch file
+          std::ifstream f(options.patch_path);
+          if (f.is_open()) {
+              std::string content((std::istreambuf_iterator<char>(f)),
+                                  std::istreambuf_iterator<char>());
+              
+              MemoryFile mf;
+              mf.path = options.patch_path;
+              mf.contents = ss.str() + "\n" + content;
+              memory_files.push_back(std::move(mf));
+          }
       }
   }
 

@@ -7,7 +7,10 @@
 #include <regex>
 #include <sstream>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
+
+#include "interface-lib.h"
 
 namespace z3dk {
 namespace {
@@ -886,6 +889,212 @@ std::string SymbolsToMlb(const std::vector<Label>& labels) {
     out << "PRG:" << std::hex << std::uppercase << label.address << std::dec
         << ":" << label.name << "\n";
   }
+  return out.str();
+}
+
+namespace {
+
+const char* MapperName(int mapper_value) {
+  switch (static_cast<mappertype>(mapper_value)) {
+    case lorom:
+      return "lorom";
+    case hirom:
+      return "hirom";
+    case sa1rom:
+      return "sa1rom";
+    case bigsa1rom:
+      return "bigsa1rom";
+    case sfxrom:
+      return "sfxrom";
+    case exlorom:
+      return "exlorom";
+    case exhirom:
+      return "exhirom";
+    case norom:
+      return "norom";
+    default:
+      return "unknown";
+  }
+}
+
+std::optional<uint32_t> SnesToPcForMapper(uint32_t addr, int mapper_value) {
+  if (addr > 0xFFFFFFu) {
+    return std::nullopt;
+  }
+  switch (static_cast<mappertype>(mapper_value)) {
+    case lorom:
+      if ((addr & 0xFE0000u) == 0x7E0000u ||
+          (addr & 0x408000u) == 0x000000u ||
+          (addr & 0x708000u) == 0x700000u) {
+        return std::nullopt;
+      }
+      return ((addr & 0x7F0000u) >> 1) | (addr & 0x7FFFu);
+    case hirom:
+      if ((addr & 0xFE0000u) == 0x7E0000u ||
+          (addr & 0x408000u) == 0x000000u) {
+        return std::nullopt;
+      }
+      return addr & 0x3FFFFFu;
+    case exlorom: {
+      if ((addr & 0xF00000u) == 0x700000u ||
+          (addr & 0x408000u) == 0x000000u) {
+        return std::nullopt;
+      }
+      uint32_t pc = ((addr & 0x7F0000u) >> 1) | (addr & 0x7FFFu);
+      if ((addr & 0x800000u) == 0u) {
+        pc += 0x400000u;
+      }
+      return pc;
+    }
+    case exhirom:
+      if ((addr & 0xFE0000u) == 0x7E0000u ||
+          (addr & 0x408000u) == 0x000000u) {
+        return std::nullopt;
+      }
+      if ((addr & 0x800000u) == 0u) {
+        return (addr & 0x3FFFFFu) | 0x400000u;
+      }
+      return addr & 0x3FFFFFu;
+    case sfxrom:
+      if ((addr & 0x600000u) == 0x600000u ||
+          (addr & 0x408000u) == 0x000000u ||
+          (addr & 0x800000u) == 0x800000u) {
+        return std::nullopt;
+      }
+      if ((addr & 0x400000u) != 0u) {
+        return addr & 0x3FFFFFu;
+      }
+      return ((addr & 0x7F0000u) >> 1) | (addr & 0x7FFFu);
+    case sa1rom: {
+      constexpr int kDefaultSa1Banks[8] = {
+          0 << 20, 1 << 20, -1, -1, 2 << 20, 3 << 20, -1, -1};
+      if ((addr & 0x408000u) == 0x008000u) {
+        int bank_base = kDefaultSa1Banks[(addr & 0xE00000u) >> 21];
+        if (bank_base < 0) {
+          return std::nullopt;
+        }
+        return static_cast<uint32_t>(bank_base) | ((addr & 0x1F0000u) >> 1) |
+               (addr & 0x007FFFu);
+      }
+      if ((addr & 0xC00000u) == 0xC00000u) {
+        int idx = static_cast<int>(((addr & 0x100000u) >> 20) |
+                                   ((addr & 0x200000u) >> 19));
+        int bank_base = kDefaultSa1Banks[idx];
+        if (bank_base < 0) {
+          return std::nullopt;
+        }
+        return static_cast<uint32_t>(bank_base) | (addr & 0x0FFFFFu);
+      }
+      return std::nullopt;
+    }
+    case bigsa1rom:
+      if ((addr & 0xC00000u) == 0xC00000u) {
+        return (addr & 0x3FFFFFu) | 0x400000u;
+      }
+      if ((addr & 0xC00000u) == 0x000000u ||
+          (addr & 0xC00000u) == 0x800000u) {
+        if ((addr & 0x008000u) == 0u) {
+          return std::nullopt;
+        }
+        return ((addr & 0x800000u) >> 2) | ((addr & 0x3F0000u) >> 1) |
+               (addr & 0x7FFFu);
+      }
+      return std::nullopt;
+    case norom:
+      return addr;
+    default:
+      return std::nullopt;
+  }
+}
+
+void AppendHexWidth(std::ostringstream* out, uint32_t value, int width) {
+  *out << std::hex << std::uppercase;
+  out->width(width);
+  out->fill('0');
+  *out << value;
+  *out << std::dec;
+}
+
+void AppendSymbolFields(std::ostringstream* out, const Label& label,
+                        int mapper_value) {
+  *out << "\"address\":\"0x";
+  AppendHexWidth(out, label.address, 6);
+  *out << "\",\"snes\":\"$";
+  AppendHexWidth(out, (label.address >> 16) & 0xFFu, 2);
+  *out << ":";
+  AppendHexWidth(out, label.address & 0xFFFFu, 4);
+  *out << "\",\"pc\":";
+  auto pc = SnesToPcForMapper(label.address, mapper_value);
+  if (pc.has_value()) {
+    *out << "\"0x";
+    AppendHexWidth(out, *pc, 6);
+    *out << "\"";
+  } else {
+    *out << "null";
+  }
+  *out << ",\"used\":" << (label.used ? "true" : "false");
+}
+
+}  // namespace
+
+std::string SymbolsToJson(const AssembleResult& result) {
+  std::vector<Label> by_addr;
+  by_addr.reserve(result.labels.size());
+  for (const auto& label : result.labels) {
+    if (!label.name.empty()) {
+      by_addr.push_back(label);
+    }
+  }
+  std::sort(by_addr.begin(), by_addr.end(), [](const Label& a, const Label& b) {
+    if (a.address != b.address) {
+      return a.address < b.address;
+    }
+    return a.name < b.name;
+  });
+
+  std::vector<Label> by_name = by_addr;
+  std::sort(by_name.begin(), by_name.end(), [](const Label& a, const Label& b) {
+    if (a.name != b.name) {
+      return a.name < b.name;
+    }
+    return a.address < b.address;
+  });
+
+  std::ostringstream out;
+  out << "{\"version\":1,\"mapper\":\"" << MapperName(result.mapper) << "\"";
+
+  out << ",\"symbols\":[";
+  bool first = true;
+  for (const auto& label : by_addr) {
+    if (!first) {
+      out << ',';
+    }
+    first = false;
+    out << "{\"name\":\"" << EscapeJson(label.name) << "\",";
+    AppendSymbolFields(&out, label, result.mapper);
+    out << "}";
+  }
+  out << "]";
+
+  out << ",\"by_name\":{";
+  first = true;
+  std::unordered_set<std::string> emitted_names;
+  emitted_names.reserve(by_name.size());
+  for (const auto& label : by_name) {
+    if (!emitted_names.insert(label.name).second) {
+      continue;
+    }
+    if (!first) {
+      out << ',';
+    }
+    first = false;
+    out << "\"" << EscapeJson(label.name) << "\":{";
+    AppendSymbolFields(&out, label, result.mapper);
+    out << "}";
+  }
+  out << "}";
+
+  out << "}";
   return out.str();
 }
 

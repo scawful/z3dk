@@ -402,6 +402,10 @@ z3lsp::DocumentState AnalyzeDocumentFull(const z3lsp::DocumentState& doc,
       lint_options.prohibited_memory_ranges = config.prohibited_memory_ranges;
   }
 
+  // Peephole rules (slot tables, forced .b width, spawn result checks).
+  z3dk::ApplyPeepholeLintConfig(config, &lint_options);
+  lint_options.source_overrides = options.memory_files;
+
   // Parse Assume Hints
   {
     std::stringstream ss(doc.text);
@@ -662,7 +666,7 @@ json BuildCompletionItems(const DocumentState& doc, const WorkspaceState& worksp
       "db", "dw", "dl", "dd", "dq", "define", "elif", "elseif", "else", "endif",
       "endmacro", "endstruct", "endwhile", "endfor", "error", "fill",
       "fillbyte", "fillword", "freecode", "freedata", "freespace", "hirom",
-      "if", "incbin", "incgfx", "incmsg", "incsrc", "include", "incdir", "lorom", "exlorom",
+      "if", "incbin", "incsrc", "include", "incdir", "lorom", "exlorom",
       "exhirom", "macro", "namespace", "org", "pad", "padbyte", "padword",
       "pc2snes", "print", "pullpc", "pushpc", "pushns", "popns", "snes2pc",
       "struct", "table", "undef", "warn", "warning", "while", "for",
@@ -819,7 +823,7 @@ json BuildSemanticTokens(const DocumentState& doc) {
         "db", "dw", "dl", "dd", "dq", "define", "elif", "elseif", "else", "endif",
         "endmacro", "endstruct", "endwhile", "endfor", "error", "fill",
         "fillbyte", "fillword", "freecode", "freedata", "freespace", "hirom",
-        "if", "incbin", "incgfx", "incmsg", "incsrc", "include", "incdir", "lorom", "exlorom",
+        "if", "incbin", "incsrc", "include", "incdir", "lorom", "exlorom",
         "exhirom", "macro", "namespace", "org", "pad", "padbyte", "padword",
         "pc2snes", "print", "pullpc", "pushpc", "pushns", "popns", "snes2pc",
         "struct", "table", "undef", "warn", "warning", "while", "for",

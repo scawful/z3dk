@@ -91,6 +91,45 @@ def test_real_phb_imbalance_still_detected() -> None:
     assert "PHB/PLB imbalance" in phb_issues[0]["message"]
 
 
+def test_phk_per_synthetic_rtl_trampoline_not_flagged_as_phb_imbalance() -> None:
+    """PHK : PER ... (synthetic RTL trampoline) must not produce PHB/PLB imbalance noise."""
+    # $008120: PHK (4B), PER +3 (62 03 00), JMP $8128 (4C 28 81), RTL (6B)
+    # $008128: NOP (EA), RTL (6B)
+    entry_addr = 0x008120
+    target_addr = 0x008128
+    rom = _make_rom(
+        {
+            snes_to_pc(entry_addr, "lorom"): bytes.fromhex("4B 62 03 00 4C 28 81 6B"),
+            snes_to_pc(target_addr, "lorom"): bytes.fromhex("EA 6B"),
+        },
+        size=0x10000,
+    )
+    tracker = StateTracker(rom, "lorom")
+    tracker.analyze_from(entry_addr, RegisterState(m_flag=True, x_flag=True))
+
+    labels = {entry_addr: "SyntheticRtlTrampoline", target_addr: "LongTarget"}
+    hooks = [(entry_addr, "SyntheticRtlTrampoline", True, True, "trampoline")]
+
+    abi_issues = check_hook_abi(tracker, labels, hooks, {}, hook_meta={})
+    assert not any("PHB/PLB imbalance" in i["message"] for i in abi_issues), abi_issues
+
+    phb_issues = check_phb_plb_pairing(rom, tracker, labels)
+    assert phb_issues == [], phb_issues
+
+
+def test_phb_phk_plb_missing_restore_plb_still_flagged() -> None:
+    """PHB : PHK : PLB : RTL (forgot final PLB) must still report PHB/PLB imbalance."""
+    addr = 0x008140
+    rom = _make_rom({snes_to_pc(addr, "lorom"): bytes.fromhex("8B 4B AB 6B")}, size=0x10000)
+    tracker = StateTracker(rom, "lorom")
+    tracker.analyze_from(addr, RegisterState(m_flag=True, x_flag=True))
+
+    labels = {addr: "ForgotRestorePlb"}
+    phb_issues = check_phb_plb_pairing(rom, tracker, labels)
+    assert len(phb_issues) == 1, phb_issues
+    assert "PHB=2, PLB=1" in phb_issues[0]["message"]
+
+
 def test_non_returning_exemptions_and_name_fallback_without_hooks_json() -> None:
     """Reset/JumpTableLocal/APU_SyncWait are exempt; real unverified hooks preserve fallback name."""
     # Infinite loop (BRA -2 = 80 FE) at each address so no return states are recorded.

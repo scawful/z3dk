@@ -4,10 +4,15 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
+#include <unordered_set>
+#include <utility>
 
 #include "z3dk_core/emit.h"
 #include "z3dk_core/opcode_table.h"
@@ -232,8 +237,9 @@ LintResult RunLint(const AssembleResult& result, const LintOptions& options) {
   }
 
   // Hook protected_size contract enforcement (Z3DK-4)
+  std::vector<HookContract> all_contracts = ExtractHookContracts(result);
   if (options.check_hook_protected_size) {
-    std::vector<HookContract> contracts = ExtractHookContracts(result);
+    std::vector<HookContract> contracts = all_contracts;
     for (const auto& hook : options.known_hooks) {
       if (hook.protected_size > 0) {
         HookContract c;
@@ -340,74 +346,309 @@ LintResult RunLint(const AssembleResult& result, const LintOptions& options) {
     code_blocks = result.written_blocks;
   }
 
+  // Intra-procedural CFG M/X width, stack-balance, call/return, and
+  // @hook expected_exit_m/x analysis (Z3DK-3).
+  auto find_code_block = [&](uint32_t addr,
+                             uint32_t* resolved_snes) -> const WrittenBlock* {
+    for (const auto& block : code_blocks) {
+      if (block.num_bytes <= 0) {
+        continue;
+      }
+      int pc_end = block.pc_offset + block.num_bytes;
+      if (block.pc_offset < 0 ||
+          pc_end > static_cast<int>(result.rom_data.size())) {
+        continue;
+      }
+      uint32_t blk_start = static_cast<uint32_t>(block.snes_offset);
+      uint32_t blk_end = blk_start + static_cast<uint32_t>(block.num_bytes);
+      if (addr >= blk_start && addr < blk_end) {
+        if (resolved_snes) *resolved_snes = addr;
+        return &block;
+      }
+      uint32_t mirrored = addr ^ 0x800000u;
+      if (mirrored >= blk_start && mirrored < blk_end) {
+        if (resolved_snes) *resolved_snes = mirrored;
+        return &block;
+      }
+    }
+    return nullptr;
+  };
+
+  // Build deduplicated sorted instruction start addresses from source_map.entries
+  // so we can determine the exact assembled width of immediate instructions.
+  std::vector<uint32_t> inst_addrs;
+  inst_addrs.reserve(result.source_map.entries.size());
+  for (const auto& entry : result.source_map.entries) {
+    inst_addrs.push_back(entry.address);
+  }
+  std::sort(inst_addrs.begin(), inst_addrs.end());
+  inst_addrs.erase(std::unique(inst_addrs.begin(), inst_addrs.end()),
+                   inst_addrs.end());
+
+  auto emitted_inst_size = [&](uint32_t snes, uint32_t blk_end_snes) -> int {
+    if (inst_addrs.empty()) {
+      return 0;
+    }
+    auto lookup = [&](uint32_t target, uint32_t limit_end) -> int {
+      auto it = std::lower_bound(inst_addrs.begin(), inst_addrs.end(), target);
+      if (it == inst_addrs.end() || *it != target) {
+        return 0;
+      }
+      auto next = it + 1;
+      uint32_t end_addr = limit_end;
+      if (next != inst_addrs.end() &&
+          ((*next & 0xFF0000u) == (target & 0xFF0000u)) &&
+          *next < end_addr) {
+        end_addr = *next;
+      }
+      if (end_addr > target) {
+        return static_cast<int>(end_addr - target);
+      }
+      return 0;
+    };
+    int sz = lookup(snes, blk_end_snes);
+    if (sz > 0) {
+      return sz;
+    }
+    return lookup(snes ^ 0x800000u, blk_end_snes ^ 0x800000u);
+  };
+
+  std::unordered_set<std::string> emitted_diag_keys;
+  auto emit_unique_diag = [&](DiagnosticSeverity severity,
+                              const std::string& message, uint32_t address) {
+    std::string key = std::to_string(static_cast<int>(severity)) + ":" +
+                      std::to_string(address) + ":" + message;
+    if (!emitted_diag_keys.insert(key).second) {
+      return;
+    }
+    AddDiagnostic(&out, severity, message, address, sources);
+  };
+
+  // Map resolved code addresses to their @hook contracts (including JSL/JML/JSR/JMP targets).
+  std::unordered_map<uint32_t, const HookContract*> contract_by_addr;
+  std::deque<uint32_t> routine_queue;
+  std::unordered_set<uint32_t> queued_routines;
+  auto enqueue_routine = [&](uint32_t addr) {
+    uint32_t resolved = 0;
+    if (!find_code_block(addr, &resolved)) {
+      return;
+    }
+    if (queued_routines.insert(resolved).second) {
+      routine_queue.push_back(resolved);
+    }
+  };
+
+  for (const auto& contract : all_contracts) {
+    uint32_t resolved = 0;
+    const WrittenBlock* blk = find_code_block(contract.address, &resolved);
+    if (!blk) {
+      continue;
+    }
+    contract_by_addr[resolved] = &contract;
+    enqueue_routine(resolved);
+
+    int pc = blk->pc_offset +
+             static_cast<int>(resolved - static_cast<uint32_t>(blk->snes_offset));
+    int blk_end_pc = blk->pc_offset + blk->num_bytes;
+    if (pc >= 0 && pc < blk_end_pc) {
+      uint8_t op = result.rom_data[pc];
+      uint32_t target = 0;
+      bool has_target = false;
+      if ((op == 0x22 || op == 0x5C) && pc + 3 < blk_end_pc) {  // JSL / JML
+        target = static_cast<uint32_t>(result.rom_data[pc + 1]) |
+                 (static_cast<uint32_t>(result.rom_data[pc + 2]) << 8) |
+                 (static_cast<uint32_t>(result.rom_data[pc + 3]) << 16);
+        has_target = true;
+      } else if ((op == 0x20 || op == 0x4C) && pc + 2 < blk_end_pc) {  // JSR / JMP
+        target = (resolved & 0xFF0000u) |
+                 static_cast<uint32_t>(result.rom_data[pc + 1]) |
+                 (static_cast<uint32_t>(result.rom_data[pc + 2]) << 8);
+        has_target = true;
+      }
+      if (has_target) {
+        uint32_t target_resolved = 0;
+        if (find_code_block(target, &target_resolved)) {
+          if (contract_by_addr.find(target_resolved) == contract_by_addr.end()) {
+            contract_by_addr[target_resolved] = &contract;
+          }
+          enqueue_routine(target_resolved);
+        }
+      }
+    }
+  }
+
   for (const auto& block : code_blocks) {
-    if (block.num_bytes <= 0) {
-      continue;
+    if (block.num_bytes > 0) {
+      enqueue_routine(static_cast<uint32_t>(block.snes_offset));
     }
-    int pc = block.pc_offset;
-    int end = block.pc_offset + block.num_bytes;
-    if (pc < 0 || end > static_cast<int>(result.rom_data.size())) {
-      continue;
+  }
+
+  struct PushEntry {
+    char reg = '?';
+    int width_bytes = 1;
+    uint32_t addr = 0;
+  };
+
+  struct CfgState {
+    int m_width = 1;
+    int x_width = 1;
+    bool m_known = true;
+    bool x_known = true;
+    std::vector<PushEntry> stack;
+    int phb_pushes = 0;
+    int phk_pushes = 0;
+    int plb_pulls = 0;
+    std::vector<std::pair<int, int>> saved_mx;
+  };
+
+  struct CallEdge {
+    uint32_t caller_snes = 0;
+    uint32_t target_snes = 0;
+    bool is_long = false;
+  };
+
+  std::unordered_set<int> globally_visited_pcs;
+  std::unordered_map<uint32_t, std::set<std::string>> routine_returns;
+  std::vector<CallEdge> call_edges;
+
+  auto analyze_routine = [&](uint32_t routine_start) {
+    const HookContract* contract = nullptr;
+    auto c_it = contract_by_addr.find(routine_start);
+    if (c_it != contract_by_addr.end()) {
+      contract = c_it->second;
     }
-    uint32_t snes = static_cast<uint32_t>(block.snes_offset);
 
-    WidthState widths;
-    widths.m_width = std::max(1, options.default_m_width_bytes);
-    widths.x_width = std::max(1, options.default_x_width_bytes);
-    widths.m_known = options.default_m_width_bytes > 0;
-    widths.x_known = options.default_x_width_bytes > 0;
+    bool routine_is_hook =
+        !options.known_hooks.empty() &&
+        IsHookAddress(options.known_hooks, routine_start);
 
-    // Stack balance tracking
-    int stack_depth = 0;
-    uint32_t routine_start = snes;
-    uint8_t last_opcode = 0;
-    bool block_is_hook = !options.known_hooks.empty() &&
-                         IsHookAddress(options.known_hooks,
-                                       static_cast<uint32_t>(block.snes_offset));
+    CfgState init;
+    init.m_width = std::max(1, options.default_m_width_bytes);
+    init.x_width = std::max(1, options.default_x_width_bytes);
+    init.m_known = options.default_m_width_bytes > 0;
+    init.x_known = options.default_x_width_bytes > 0;
 
-    while (pc < end) {
-      uint8_t opcode = result.rom_data[pc];
-      
-      // Apply state overrides
+    if (contract && !contract->skip_abi.value_or(false)) {
+      if (contract->expected_m.has_value()) {
+        init.m_width = (*contract->expected_m == 16) ? 2 : 1;
+        init.m_known = true;
+      }
+      if (contract->expected_x.has_value()) {
+        init.x_width = (*contract->expected_x == 16) ? 2 : 1;
+        init.x_known = true;
+      }
+    }
+
+    using VisitKey = std::tuple<int, int, int, bool, bool, size_t, int>;
+    std::set<VisitKey> visited;
+    std::deque<std::pair<uint32_t, CfgState>> worklist;
+    worklist.emplace_back(routine_start, std::move(init));
+
+    const int kMaxRoutineSteps = 2048;
+    int steps = 0;
+
+    while (!worklist.empty() && steps < kMaxRoutineSteps) {
+      uint32_t snes = worklist.front().first;
+      CfgState state = std::move(worklist.front().second);
+      worklist.pop_front();
+
+      uint32_t resolved_snes = 0;
+      const WrittenBlock* blk = find_code_block(snes, &resolved_snes);
+      if (!blk) {
+        continue;
+      }
+      snes = resolved_snes;
+      uint32_t blk_start_snes = static_cast<uint32_t>(blk->snes_offset);
+      uint32_t blk_end_snes = blk_start_snes + static_cast<uint32_t>(blk->num_bytes);
+      int pc = blk->pc_offset + static_cast<int>(snes - blk_start_snes);
+      int blk_end_pc = blk->pc_offset + blk->num_bytes;
+
+      // Apply state overrides at current instruction
       for (const auto& override : options.state_overrides) {
-        if (override.address == snes) {
+        if (override.address == snes || (override.address ^ 0x800000u) == snes) {
           if (override.m_width > 0) {
-            widths.m_width = override.m_width;
-            widths.m_known = true;
+            state.m_width = override.m_width;
+            state.m_known = true;
           }
           if (override.x_width > 0) {
-            widths.x_width = override.x_width;
-            widths.x_known = true;
+            state.x_width = override.x_width;
+            state.x_known = true;
           }
         }
       }
 
+      int bank_net = state.phb_pushes + state.phk_pushes - state.plb_pulls;
+      VisitKey vkey{pc, state.m_width, state.x_width, state.m_known,
+                    state.x_known, state.stack.size(), bank_net};
+      if (!visited.insert(vkey).second) {
+        continue;
+      }
+      ++steps;
+      globally_visited_pcs.insert(pc);
+
+      uint8_t opcode = result.rom_data[pc];
       const OpcodeInfo& info = GetOpcodeInfo(opcode);
 
-      int m_width = widths.m_known ? widths.m_width
-                                   : std::max(1, options.default_m_width_bytes);
-      int x_width = widths.x_known ? widths.x_width
-                                   : std::max(1, options.default_x_width_bytes);
+      int m_width = state.m_known ? state.m_width
+                                  : std::max(1, options.default_m_width_bytes);
+      int x_width = state.x_known ? state.x_width
+                                  : std::max(1, options.default_x_width_bytes);
       int operand_size = OperandSizeBytes(info.mode, m_width, x_width);
+      int step_size = 1 + operand_size;
 
-      if (pc + 1 + operand_size > end) {
-        break;
+      // Immediate width checks (unknown M/X and immediate-vs-flag desync)
+      if (IsImmediateMMode(info.mode)) {
+        if (options.warn_unknown_width && !state.m_known) {
+          emit_unique_diag(DiagnosticSeverity::kWarning,
+                           "Immediate size depends on M flag (unknown state)",
+                           snes);
+        }
+        int actual_size = emitted_inst_size(snes, blk_end_snes);
+        if (options.check_immediate_width_mismatch && state.m_known &&
+            (actual_size == 2 || actual_size == 3) &&
+            actual_size != (1 + state.m_width)) {
+          char buf[160];
+          std::snprintf(
+              buf, sizeof(buf),
+              "Immediate width mismatch at $%06X: %s immediate assembled as "
+              "%d-bit while M is %d-bit",
+              snes, info.mnemonic, (actual_size - 1) * 8, state.m_width * 8);
+          emit_unique_diag(DiagnosticSeverity::kError, buf, snes);
+          step_size = actual_size;
+        }
+      }
+      if (IsImmediateXMode(info.mode)) {
+        if (options.warn_unknown_width && !state.x_known) {
+          emit_unique_diag(DiagnosticSeverity::kWarning,
+                           "Immediate size depends on X flag (unknown state)",
+                           snes);
+        }
+        int actual_size = emitted_inst_size(snes, blk_end_snes);
+        if (options.check_immediate_width_mismatch && state.x_known &&
+            (actual_size == 2 || actual_size == 3) &&
+            actual_size != (1 + state.x_width)) {
+          char buf[160];
+          std::snprintf(
+              buf, sizeof(buf),
+              "Immediate width mismatch at $%06X: %s immediate assembled as "
+              "%d-bit while X is %d-bit",
+              snes, info.mnemonic, (actual_size - 1) * 8, state.x_width * 8);
+          emit_unique_diag(DiagnosticSeverity::kError, buf, snes);
+          step_size = actual_size;
+        }
       }
 
-      if (options.warn_unknown_width) {
-        if (IsImmediateMMode(info.mode) && !widths.m_known) {
-          AddDiagnostic(&out, DiagnosticSeverity::kWarning,
-                        "Immediate size depends on M flag (unknown state)",
-                        snes, sources);
-        }
-        if (IsImmediateXMode(info.mode) && !widths.x_known) {
-          AddDiagnostic(&out, DiagnosticSeverity::kWarning,
-                        "Immediate size depends on X flag (unknown state)",
-                        snes, sources);
-        }
+      if (pc + step_size > blk_end_pc) {
+        continue;
       }
 
-      if (options.warn_branch_outside_bank && IsRelativeMode(info.mode)) {
+      for (int d = 1; d < step_size; ++d) {
+        globally_visited_pcs.insert(pc + d);
+      }
+
+      // Relative branch target calculation & bank check
+      int32_t rel_target_16 = -1;
+      if (IsRelativeMode(info.mode)) {
         int32_t offset = 0;
         if (info.mode == AddrMode::kRelative8) {
           offset = static_cast<int8_t>(result.rom_data[pc + 1]);
@@ -416,97 +657,346 @@ LintResult RunLint(const AssembleResult& result, const LintOptions& options) {
           uint16_t hi = result.rom_data[pc + 2];
           offset = static_cast<int16_t>((hi << 8) | lo);
         }
-        uint32_t base = (snes & 0xFFFF);
-        int32_t target = static_cast<int32_t>(base + 1 + operand_size + offset);
-        if (target < 0x8000 || target > 0xFFFF) {
-          std::string message = "Branch target leaves current bank (target $";
-          char buffer[32];
-          std::snprintf(buffer, sizeof(buffer), "%04X)", target & 0xFFFF);
-          message += buffer;
-          AddDiagnostic(&out, DiagnosticSeverity::kWarning, message, snes,
-                        sources);
+        uint32_t base = (snes & 0xFFFFu);
+        rel_target_16 = static_cast<int32_t>(base + step_size + offset);
+        if (options.warn_branch_outside_bank &&
+            (rel_target_16 < 0x8000 || rel_target_16 > 0xFFFF)) {
+          char buf[96];
+          std::snprintf(buf, sizeof(buf),
+                        "Branch target leaves current bank (target $%04X)",
+                        rel_target_16 & 0xFFFF);
+          emit_unique_diag(DiagnosticSeverity::kWarning, buf, snes);
         }
       }
 
-      // Stack balance and return type checks
       std::string_view mn(info.mnemonic);
+
+      // Width-aware stack & PHB/PHK/PER/PLB tracking
       if (options.warn_stack_balance) {
-        if (IsPushMnemonic(mn)) {
-          stack_depth++;
+        if (opcode == 0x48) {  // PHA
+          state.stack.push_back({'A', m_width, snes});
+        } else if (opcode == 0xDA) {  // PHX
+          state.stack.push_back({'X', x_width, snes});
+        } else if (opcode == 0x5A) {  // PHY
+          state.stack.push_back({'Y', x_width, snes});
+        } else if (opcode == 0x8B) {  // PHB
+          state.phb_pushes++;
+          state.stack.push_back({'B', 1, snes});
+        } else if (opcode == 0x4B) {  // PHK
+          // Ignore `PHK : PER/PEA/PEI` synthetic RTL return-bank pushes.
+          bool synthetic_rtl =
+              (pc + 1 < blk_end_pc) &&
+              (result.rom_data[pc + 1] == 0x62 ||
+               result.rom_data[pc + 1] == 0xF4 ||
+               result.rom_data[pc + 1] == 0xD4);
+          if (!synthetic_rtl) {
+            state.phk_pushes++;
+            state.stack.push_back({'K', 1, snes});
+          }
+        } else if (opcode == 0x0B) {  // PHD
+          state.stack.push_back({'D', 2, snes});
+        } else if (opcode == 0x08) {  // PHP
+          state.stack.push_back({'P', 1, snes});
+          state.saved_mx.emplace_back(state.m_known ? state.m_width : 0,
+                                      state.x_known ? state.x_width : 0);
         } else if (IsPullMnemonic(mn)) {
-          stack_depth--;
-          if (stack_depth < 0) {
+          int pull_width = 1;
+          if (opcode == 0x68) pull_width = m_width;       // PLA
+          else if (opcode == 0xFA) pull_width = x_width;  // PLX
+          else if (opcode == 0x7A) pull_width = x_width;  // PLY
+          else if (opcode == 0x2B) pull_width = 2;        // PLD
+          else if (opcode == 0xAB) {                      // PLB
+            pull_width = 1;
+            state.plb_pulls++;
+          } else if (opcode == 0x28) {                    // PLP
+            pull_width = 1;
+          }
+
+          if (state.stack.empty()) {
             char buf[128];
             std::snprintf(buf, sizeof(buf),
                           "Stack underflow: more pulls than pushes at $%06X",
                           snes);
-            AddDiagnostic(&out, DiagnosticSeverity::kWarning, buf, snes,
-                          sources);
-            stack_depth = 0;
+            emit_unique_diag(DiagnosticSeverity::kWarning, buf, snes);
+          } else {
+            PushEntry top = state.stack.back();
+            state.stack.pop_back();
+            if (top.width_bytes != pull_width) {
+              char buf[160];
+              std::snprintf(
+                  buf, sizeof(buf),
+                  "Stack width mismatch at %s ($%06X): pushed %d-bit at $%06X "
+                  "but pulled %d-bit",
+                  info.mnemonic, snes, top.width_bytes * 8, top.addr,
+                  pull_width * 8);
+              emit_unique_diag(DiagnosticSeverity::kError, buf, snes);
+            }
           }
-        }
-
-        if (IsReturnMnemonic(mn) && stack_depth != 0) {
-          char buf[128];
-          std::snprintf(buf, sizeof(buf),
-                        "Stack imbalance at %s ($%06X): net depth %+d "
-                        "(routine started at $%06X)",
-                        info.mnemonic, snes, stack_depth, routine_start);
-          AddDiagnostic(&out, DiagnosticSeverity::kWarning, buf, snes, sources);
-        }
-
-        if (IsReturnMnemonic(mn)) {
-          stack_depth = 0;
-          routine_start = snes + 1 + static_cast<uint32_t>(operand_size);
         }
       }
 
-      if (options.warn_hook_return && block_is_hook && IsReturnMnemonic(mn)) {
-        if (mn == "RTS") {
+      // Flag updates (REP, SEP, PLP, XCE)
+      if (opcode == 0xC2 && operand_size == 1) {  // REP
+        uint8_t mask = result.rom_data[pc + 1];
+        if (mask & 0x20) {
+          state.m_width = 2;
+          state.m_known = true;
+        }
+        if (mask & 0x10) {
+          state.x_width = 2;
+          state.x_known = true;
+        }
+      } else if (opcode == 0xE2 && operand_size == 1) {  // SEP
+        uint8_t mask = result.rom_data[pc + 1];
+        if (mask & 0x20) {
+          state.m_width = 1;
+          state.m_known = true;
+        }
+        if (mask & 0x10) {
+          state.x_width = 1;
+          state.x_known = true;
+        }
+      } else if (opcode == 0x28) {  // PLP
+        if (!state.saved_mx.empty()) {
+          auto saved = state.saved_mx.back();
+          state.saved_mx.pop_back();
+          if (saved.first > 0) {
+            state.m_width = saved.first;
+            state.m_known = true;
+          } else {
+            state.m_known = false;
+          }
+          if (saved.second > 0) {
+            state.x_width = saved.second;
+            state.x_known = true;
+          } else {
+            state.x_known = false;
+          }
+        } else {
+          state.m_known = false;
+          state.x_known = false;
+        }
+      } else if (opcode == 0xFB) {  // XCE
+        state.m_width = 1;
+        state.x_width = 1;
+        state.m_known = true;
+        state.x_known = true;
+      }
+
+      // Return instructions: check stack, PHB/PLB, hook return kind, and expected_exit_m/x
+      if (IsReturnMnemonic(mn)) {
+        routine_returns[routine_start].insert(std::string(mn));
+
+        if (options.warn_hook_return && routine_is_hook && mn == "RTS") {
           char buf[128];
           std::snprintf(buf, sizeof(buf),
                         "Hook at $%06X returns with RTS instead of RTL "
                         "(hooks are called via JSL/JML)",
-                        static_cast<uint32_t>(block.snes_offset));
-          AddDiagnostic(&out, DiagnosticSeverity::kWarning, buf, snes, sources);
+                        routine_start);
+          emit_unique_diag(DiagnosticSeverity::kWarning, buf, snes);
         }
+
+        if (options.warn_stack_balance) {
+          int bank_pushes = state.phb_pushes + state.phk_pushes;
+          bool bank_imbalanced = (bank_pushes != state.plb_pulls);
+          if (bank_imbalanced) {
+            char buf[160];
+            std::snprintf(
+                buf, sizeof(buf),
+                "PHB/PLB imbalance at %s ($%06X): pushes=%d, pulls=%d "
+                "(routine started at $%06X)",
+                info.mnemonic, snes, bank_pushes, state.plb_pulls,
+                routine_start);
+            emit_unique_diag(DiagnosticSeverity::kWarning, buf, snes);
+          }
+
+          bool has_non_bank_leak = false;
+          for (const auto& entry : state.stack) {
+            if (entry.reg != 'B' && entry.reg != 'K') {
+              has_non_bank_leak = true;
+              break;
+            }
+          }
+          if (!state.stack.empty() && (!bank_imbalanced || has_non_bank_leak)) {
+            char buf[160];
+            std::snprintf(buf, sizeof(buf),
+                          "Stack imbalance at %s ($%06X): net depth +%zu "
+                          "(routine started at $%06X)",
+                          info.mnemonic, snes, state.stack.size(),
+                          routine_start);
+            emit_unique_diag(DiagnosticSeverity::kWarning, buf, snes);
+          }
+        }
+
+        if (options.check_hook_exit_state && contract != nullptr &&
+            !contract->skip_abi.value_or(false) && mn != "RTI") {
+          const char* hook_label =
+              !contract->name.empty() ? contract->name.c_str() : "unnamed";
+          if (contract->expected_exit_m.has_value()) {
+            int exp_m_bytes = (*contract->expected_exit_m == 16) ? 2 : 1;
+            if (!state.m_known || state.m_width != exp_m_bytes) {
+              char buf[192];
+              std::snprintf(
+                  buf, sizeof(buf),
+                  "Hook '%s' at $%06X exited at $%06X with M=%s "
+                  "(expected_exit_m=%d)",
+                  hook_label, contract->address, snes,
+                  state.m_known ? (state.m_width == 2 ? "16-bit" : "8-bit")
+                                : "unknown",
+                  *contract->expected_exit_m);
+              emit_unique_diag(DiagnosticSeverity::kError, buf, snes);
+            }
+          }
+          if (contract->expected_exit_x.has_value()) {
+            int exp_x_bytes = (*contract->expected_exit_x == 16) ? 2 : 1;
+            if (!state.x_known || state.x_width != exp_x_bytes) {
+              char buf[192];
+              std::snprintf(
+                  buf, sizeof(buf),
+                  "Hook '%s' at $%06X exited at $%06X with X=%s "
+                  "(expected_exit_x=%d)",
+                  hook_label, contract->address, snes,
+                  state.x_known ? (state.x_width == 2 ? "16-bit" : "8-bit")
+                                : "unknown",
+                  *contract->expected_exit_x);
+              emit_unique_diag(DiagnosticSeverity::kError, buf, snes);
+            }
+          }
+        }
+        continue;
       }
 
-      last_opcode = opcode;
+      uint32_t next_snes = snes + static_cast<uint32_t>(step_size);
+      int next_pc = pc + step_size;
 
-      if (info.mnemonic == std::string("REP") && operand_size == 1) {
-        uint8_t mask = result.rom_data[pc + 1];
-        if (mask & 0x20) {
-          widths.m_width = 2;
-          widths.m_known = true;
+      // Control-flow transfers
+      if (opcode == 0x80 || opcode == 0x82) {  // BRA / BRL (unconditional)
+        if (rel_target_16 >= 0x8000 && rel_target_16 <= 0xFFFF) {
+          uint32_t target_snes =
+              (snes & 0xFF0000u) | static_cast<uint32_t>(rel_target_16);
+          worklist.emplace_back(target_snes, std::move(state));
         }
-        if (mask & 0x10) {
-          widths.x_width = 2;
-          widths.x_known = true;
-        }
-      } else if (info.mnemonic == std::string("SEP") && operand_size == 1) {
-        uint8_t mask = result.rom_data[pc + 1];
-        if (mask & 0x20) {
-          widths.m_width = 1;
-          widths.m_known = true;
-        }
-        if (mask & 0x10) {
-          widths.x_width = 1;
-          widths.x_known = true;
-        }
-      } else if (info.mnemonic == std::string("PLP") ||
-                 info.mnemonic == std::string("RTI")) {
-        widths.m_known = false;
-        widths.x_known = false;
-      } else if (info.mnemonic == std::string("XCE")) {
-        widths.m_width = 1;
-        widths.x_width = 1;
-        widths.m_known = true;
-        widths.x_known = true;
+        continue;
       }
 
-      pc += 1 + operand_size;
-      snes += static_cast<uint32_t>(1 + operand_size);
+      if (IsRelativeMode(info.mode) && opcode != 0x62) {  // Conditional branch (not PER)
+        if (rel_target_16 >= 0x8000 && rel_target_16 <= 0xFFFF) {
+          uint32_t target_snes =
+              (snes & 0xFF0000u) | static_cast<uint32_t>(rel_target_16);
+          worklist.emplace_back(target_snes, state);
+        }
+        if (next_pc < blk_end_pc) {
+          worklist.emplace_back(next_snes, std::move(state));
+        }
+        continue;
+      }
+
+      if (opcode == 0x4C) {  // JMP abs (tail jump inside same routine)
+        uint32_t target_snes =
+            (snes & 0xFF0000u) |
+            static_cast<uint32_t>(result.rom_data[pc + 1]) |
+            (static_cast<uint32_t>(result.rom_data[pc + 2]) << 8);
+        worklist.emplace_back(target_snes, std::move(state));
+        continue;
+      }
+
+      if (opcode == 0x5C) {  // JML long (tail jump)
+        uint32_t target_snes =
+            static_cast<uint32_t>(result.rom_data[pc + 1]) |
+            (static_cast<uint32_t>(result.rom_data[pc + 2]) << 8) |
+            (static_cast<uint32_t>(result.rom_data[pc + 3]) << 16);
+        worklist.emplace_back(target_snes, std::move(state));
+        continue;
+      }
+
+      if (opcode == 0x6C || opcode == 0x7C || opcode == 0xDC ||
+          opcode == 0xDB) {  // Indirect JMP/JML or STP
+        continue;
+      }
+
+      if (opcode == 0x20) {  // JSR abs
+        uint32_t target_snes =
+            (snes & 0xFF0000u) |
+            static_cast<uint32_t>(result.rom_data[pc + 1]) |
+            (static_cast<uint32_t>(result.rom_data[pc + 2]) << 8);
+        call_edges.push_back({snes, target_snes, false});
+        enqueue_routine(target_snes);
+      } else if (opcode == 0x22) {  // JSL long
+        uint32_t target_snes =
+            static_cast<uint32_t>(result.rom_data[pc + 1]) |
+            (static_cast<uint32_t>(result.rom_data[pc + 2]) << 8) |
+            (static_cast<uint32_t>(result.rom_data[pc + 3]) << 16);
+        call_edges.push_back({snes, target_snes, true});
+        enqueue_routine(target_snes);
+      }
+
+      if (next_pc < blk_end_pc) {
+        worklist.emplace_back(next_snes, std::move(state));
+      }
+    }
+  };
+
+  auto drain_queue = [&]() {
+    while (!routine_queue.empty()) {
+      uint32_t entry = routine_queue.front();
+      routine_queue.pop_front();
+      analyze_routine(entry);
+    }
+  };
+
+  // Phase A: analyze seeded hooks, block starts, and discovered JSR/JSL targets
+  drain_queue();
+
+  // Phase B: pick up any consecutive unvisited routines sitting after an earlier
+  // return/jump inside the same code block.
+  for (const auto& block : code_blocks) {
+    if (block.num_bytes <= 0) {
+      continue;
+    }
+    int pc_end = block.pc_offset + block.num_bytes;
+    if (block.pc_offset < 0 ||
+        pc_end > static_cast<int>(result.rom_data.size())) {
+      continue;
+    }
+    for (int pc = block.pc_offset; pc < pc_end; ++pc) {
+      if (globally_visited_pcs.count(pc) == 0) {
+        uint32_t snes = static_cast<uint32_t>(block.snes_offset) +
+                        static_cast<uint32_t>(pc - block.pc_offset);
+        enqueue_routine(snes);
+        drain_queue();
+      }
+    }
+  }
+
+  // Call/return kind consistency check (JSR -> RTL or JSL -> RTS)
+  if (options.check_call_return_mismatch) {
+    for (const auto& edge : call_edges) {
+      auto ret_it = routine_returns.find(edge.target_snes);
+      if (ret_it == routine_returns.end()) {
+        ret_it = routine_returns.find(edge.target_snes ^ 0x800000u);
+      }
+      if (ret_it == routine_returns.end() || ret_it->second.empty()) {
+        continue;
+      }
+      const auto& rets = ret_it->second;
+      if (!edge.is_long && rets.count("RTL") > 0 && rets.count("RTS") == 0) {
+        char buf[160];
+        std::snprintf(
+            buf, sizeof(buf),
+            "Call/return mismatch at $%06X: JSR targets $%06X which returns "
+            "with RTL instead of RTS",
+            edge.caller_snes, edge.target_snes);
+        emit_unique_diag(DiagnosticSeverity::kError, buf, edge.caller_snes);
+      } else if (edge.is_long && rets.count("RTS") > 0 &&
+                 rets.count("RTL") == 0) {
+        char buf[160];
+        std::snprintf(
+            buf, sizeof(buf),
+            "Call/return mismatch at $%06X: JSL targets $%06X which returns "
+            "with RTS instead of RTL",
+            edge.caller_snes, edge.target_snes);
+        emit_unique_diag(DiagnosticSeverity::kError, buf, edge.caller_snes);
+      }
     }
   }
 

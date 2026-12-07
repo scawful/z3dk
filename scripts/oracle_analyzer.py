@@ -773,6 +773,49 @@ def check_hook_states(
     return violations
 
 
+def _count_dbr_pushes_and_pulls(
+    stack_ops: list,
+    rom_data: Optional[bytes] = None,
+) -> tuple[int, int]:
+    """Count DBR pushes (PHB + DBR-setting PHK) vs PLB pulls.
+
+    Ignores synthetic RTL/trampoline PHK pushes (e.g. `PHK : PER ...`,
+    `PHK : PEA ...`, `PHK : PEI ...`, or any PHK not followed by a PLB)
+    so jump-table / long-return trampolines are not misclassified as
+    PHB/PLB imbalances while real `PHB` leaks and `PHB : PHK : PLB ... PLB`
+    patterns are tracked accurately.
+    """
+    pushes = 0
+    pulls = 0
+    for idx, op in enumerate(stack_ops):
+        if op.opcode == 'PHB':
+            pushes += 1
+        elif op.opcode == 'PHK':
+            if idx + 1 < len(stack_ops) and stack_ops[idx + 1].opcode in ('PER', 'PEA', 'PEI'):
+                continue
+            if rom_data is not None:
+                pc = snes_to_pc(op.addr, 'lorom')
+                if 0 <= pc + 1 < len(rom_data) and rom_data[pc + 1] in (0x62, 0xF4, 0xD4):
+                    continue
+            is_dbr_phk = False
+            if rom_data is not None:
+                pc = snes_to_pc(op.addr, 'lorom')
+                if 0 <= pc + 1 < len(rom_data) and rom_data[pc + 1] == 0xAB:
+                    is_dbr_phk = True
+            if not is_dbr_phk:
+                for later in stack_ops[idx + 1 :]:
+                    if later.opcode == 'PLB':
+                        is_dbr_phk = True
+                        break
+                    if later.opcode in ('PER', 'PEA', 'PEI', 'RTL', 'RTS', 'RTI'):
+                        break
+            if is_dbr_phk:
+                pushes += 1
+        elif op.opcode == 'PLB':
+            pulls += 1
+    return pushes, pulls
+
+
 def check_hook_abi(
     tracker: StateTracker,
     labels: dict[int, str],
@@ -856,9 +899,10 @@ def check_hook_abi(
                 counts = {}
                 for op in local_ops:
                     counts[op.opcode] = counts.get(op.opcode, 0) + 1
-                # Count PHK alongside PHB for DBR balance (e.g. PHB : PHK : PLB ... PLB).
-                bank_pushes = counts.get("PHB", 0) + counts.get("PHK", 0)
-                bank_pulls = counts.get("PLB", 0)
+                # Count PHK alongside PHB for DBR balance (ignoring PHK : PER/PEA/PEI trampolines).
+                bank_pushes, bank_pulls = _count_dbr_pushes_and_pulls(
+                    ret_state.stack_ops, getattr(tracker, 'rom_data', None)
+                )
                 if bank_pushes != bank_pulls:
                     issues.append({
                         'severity': 'warning',
@@ -1358,14 +1402,10 @@ def check_phb_plb_pairing(
             if not ret_state.stack_ops:
                 continue
 
-            # Count PHB/PHK and PLB in this routine's stack ops (skip call/return ops)
-            phb_count = 0
-            plb_count = 0
-            for op in ret_state.stack_ops:
-                if op.opcode in ('PHB', 'PHK'):
-                    phb_count += 1
-                elif op.opcode == 'PLB':
-                    plb_count += 1
+            # Count PHB + DBR-setting PHK vs PLB (ignoring PHK : PER/PEA/PEI trampolines)
+            phb_count, plb_count = _count_dbr_pushes_and_pulls(
+                ret_state.stack_ops, rom_data
+            )
 
             if phb_count != plb_count:
                 routine_label = labels.get(routine_start, f"${routine_start:06X}")

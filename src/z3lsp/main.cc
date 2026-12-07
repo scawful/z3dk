@@ -28,6 +28,7 @@
 #include "parser.h"
 #include "knowledge.h"
 #include "lsp_handlers.h"
+#include "hazard_diagnostics.h"
 
 namespace fs = std::filesystem;
 using json = nlohmann::json;
@@ -44,15 +45,81 @@ void PublishDiagnostics(const z3lsp::DocumentState& doc);
 z3lsp::DocumentState AnalyzeDocumentFull(const z3lsp::DocumentState& doc, const z3lsp::WorkspaceState& workspace,
                                const std::unordered_map<std::string, z3lsp::DocumentState>* open_documents);
 
-z3lsp::DocumentState AnalyzeDocumentLight(const z3lsp::DocumentState& doc) {
+std::unordered_map<std::string, std::string> CollectOpenMemoryMap(
+    const z3lsp::DocumentState& doc,
+    const std::unordered_map<std::string, z3lsp::DocumentState>* open_documents) {
+  std::unordered_map<std::string, std::string> memory_map;
+  if (open_documents) {
+    for (const auto& entry : *open_documents) {
+      if (entry.second.path.empty()) {
+        continue;
+      }
+      memory_map[entry.second.path] = entry.second.text;
+    }
+  }
+  if (!doc.path.empty()) {
+    memory_map[doc.path] = doc.text;
+  }
+  return memory_map;
+}
+
+std::vector<std::string> CollectDocumentIncludePaths(
+    const z3lsp::DocumentState& doc,
+    const z3lsp::WorkspaceState& workspace) {
+  std::vector<std::string> include_paths;
+  z3dk::Config config;
+  fs::path config_dir;
+  if (workspace.config.has_value()) {
+    config = *workspace.config;
+    if (workspace.config_path.has_value()) {
+      config_dir = workspace.config_path->parent_path();
+    }
+  } else if (!doc.path.empty()) {
+    fs::path local_config = fs::path(doc.path).parent_path() / "z3dk.toml";
+    if (fs::exists(local_config)) {
+      config = z3dk::LoadConfigIfExists(local_config.string());
+      config_dir = local_config.parent_path();
+    }
+  }
+  if (!config.include_paths.empty()) {
+    include_paths = z3lsp::ResolveIncludePaths(config, config_dir);
+  }
+  fs::path doc_dir = fs::path(doc.path).parent_path();
+  if (!doc_dir.empty() &&
+      std::find(include_paths.begin(), include_paths.end(), doc_dir.string()) ==
+          include_paths.end()) {
+    include_paths.push_back(doc_dir.string());
+  }
+  if (!workspace.root.empty() &&
+      std::find(include_paths.begin(), include_paths.end(), workspace.root.string()) ==
+          include_paths.end()) {
+    include_paths.push_back(workspace.root.string());
+  }
+  return include_paths;
+}
+
+z3lsp::DocumentState AnalyzeDocumentLight(
+    const z3lsp::DocumentState& doc,
+    const z3lsp::WorkspaceState& workspace,
+    const std::unordered_map<std::string, z3lsp::DocumentState>* open_documents) {
   z3lsp::DocumentState updated = doc;
   // Lightweight Parsing: properties that can be determined from the file text alone
-  // without resolving includes or running the assembler.
+  // without running the assembler.
   updated.symbols = z3lsp::ParseFileText(doc.text, doc.uri).symbols;
-  
-  // We preserve the old diagnostics/labels/defines from 'doc' so they don't disappear
-  // while waiting for the heavy analysis.
-  
+
+  // Refresh source-level hazard diagnostics immediately on edit while preserving
+  // prior full-analysis diagnostics until the debounced full pass completes.
+  if (!z3lsp::IsGitIgnoredPath(workspace, fs::path(doc.path))) {
+    auto memory_map = CollectOpenMemoryMap(doc, open_documents);
+    auto include_paths = CollectDocumentIncludePaths(doc, workspace);
+    auto hazard_opts =
+        z3lsp::BuildHazardOptions(doc.defines, doc.labels, include_paths, &memory_map);
+    auto hazard_diags = z3lsp::DiagnoseSourceHazards(doc.text, doc.path, hazard_opts);
+    updated.diagnostics =
+        z3lsp::MergeDiagnosticsWithHazards(doc.base_diagnostics, hazard_diags,
+                                           /*replace_stale_branch_literals=*/true);
+  }
+
   updated.BuildLookupMaps();
   return updated;
 }
@@ -235,6 +302,7 @@ z3lsp::DocumentState AnalyzeDocumentFull(const z3lsp::DocumentState& doc,
   if (z3lsp::IsGitIgnoredPath(workspace, doc_path)) {
     updated.symbols = std::move(doc_symbols);
     updated.diagnostics.clear();
+    updated.base_diagnostics.clear();
     updated.labels.clear();
     updated.defines.clear();
     updated.source_map = z3dk::SourceMap{};
@@ -548,6 +616,17 @@ z3lsp::DocumentState AnalyzeDocumentFull(const z3lsp::DocumentState& doc,
             return d.message.find("Missing org or freespace command") != std::string::npos;
           }), diags.end());
     }
+  }
+
+  // Save full-analysis diagnostics before layering live source-level hazard diagnostics.
+  updated.base_diagnostics = updated.diagnostics;
+  {
+    auto memory_map = CollectOpenMemoryMap(doc, open_documents);
+    auto hazard_opts = z3lsp::BuildHazardOptions(
+        updated.defines, updated.labels, include_paths_for_index, &memory_map);
+    auto hazard_diags = z3lsp::DiagnoseSourceHazards(doc.text, doc.path, hazard_opts);
+    updated.diagnostics =
+        z3lsp::MergeDiagnosticsWithHazards(updated.base_diagnostics, hazard_diags);
   }
 
   return updated;
@@ -1578,8 +1657,25 @@ int main(int argc, char** argv) {
         documents.at(root_uri).last_change = it->second.last_change;
       }
 
-      // Do lightweight symbol extraction (fast) for immediate responsiveness
-      it->second = AnalyzeDocumentLight(it->second);
+      // Do lightweight symbol extraction + instant source-level hazard diagnostics
+      it->second = AnalyzeDocumentLight(it->second, workspace, &documents);
+      PublishDiagnostics(it->second);
+      continue;
+    }
+
+    if (method == "textDocument/didSave") {
+      auto params = request.value("params", json::object());
+      auto text_doc = params.value("textDocument", json::object());
+      std::string uri = text_doc.value("uri", "");
+      auto it = documents.find(uri);
+      if (it == documents.end()) {
+        continue;
+      }
+      if (params.contains("text") && params["text"].is_string()) {
+        it->second.text = params["text"].get<std::string>();
+      }
+      it->second = AnalyzeDocumentFull(it->second, workspace, &documents);
+      PublishDiagnostics(it->second);
       continue;
     }
 

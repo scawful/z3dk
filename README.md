@@ -2,7 +2,7 @@
 
 Z3DK is a modern toolchain for SNES development, specializing in *The Legend of Zelda: A Link to the Past* (Zelda 3) ROM hacking. It is a hard fork of [Asar](https://github.com/RPGHacker/asar) (v1.81+) that adds structured output, a language server, and deep integration for modern IDEs.
 
-**Status:** Active Development (Alpha)
+**Status:** Active Development (Beta)
 
 ## Core Components
 
@@ -21,12 +21,11 @@ Z3DK is a modern toolchain for SNES development, specializing in *The Legend of 
 ```bash
 git clone https://github.com/scawful/z3dk.git
 cd z3dk
-mkdir build && cd build
-cmake ..
-make
+cmake -S . -B build
+cmake --build build --parallel
 ```
 
-If your compiler lacks C++20, disable the language server with `cmake -DZ3DK_BUILD_LSP=OFF ..`.
+If your compiler lacks C++20, configure with `cmake -S . -B build -DZ3DK_BUILD_LSP=OFF`.
 
 **Executables:**
 - `build/bin/z3asm`

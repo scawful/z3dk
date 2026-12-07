@@ -94,9 +94,12 @@ bool IsReturnMnemonic(std::string_view mn) {
 }
 
 bool IsHookAddress(const std::vector<Hook>& hooks, uint32_t address) {
+  // hooks.json uses the org address ($00 bank); written blocks use the
+  // FastROM mirror ($80 bank). Compare without the mirror bit.
+  address &= 0x7FFFFF;
   for (const auto& hook : hooks) {
-    if (address >= hook.address &&
-        address < hook.address + std::max(1, hook.size)) {
+    uint32_t start = hook.address & 0x7FFFFF;
+    if (address >= start && address < start + std::max(1, hook.size)) {
       return true;
     }
   }
@@ -153,12 +156,7 @@ LintResult RunLint(const AssembleResult& result, const LintOptions& options) {
         bool is_freespace = (addr >= 0xF00000) || ((addr & 0xFFFF) >= 0x8000 && (addr & 0x7FFF) >= 0x7000);
         
         if (!is_freespace) {
-          for (const auto& hook : options.known_hooks) {
-            if (addr >= hook.address && addr < hook.address + std::max(1, hook.size)) {
-              is_known = true;
-              break;
-            }
-          }
+          is_known = IsHookAddress(options.known_hooks, addr);
           if (!is_known) {
             char buf[128];
             std::snprintf(buf, sizeof(buf), "Unauthorized hook at $%06X (not in hooks.json)", addr);

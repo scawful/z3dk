@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Mini expression parser/evaluator for Oracle tooling.
 
-Keep in sync with oracle-of-secrets/scripts/mesen2_client_lib/expr.py.
+Keep in sync with mesen2-oos/tools/oos_client/mesen2_client_lib/expr.py.
 """
 from __future__ import annotations
 

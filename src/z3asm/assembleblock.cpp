@@ -574,6 +574,7 @@ static void cleartable()
 
 struct pushable {
 	int arch;
+	bool snespos_valid;
 	int snespos;
 	int snesstart;
 	int snesposreal;
@@ -922,6 +923,7 @@ int single_line_for_tracker;
 static void push_pc()
 {
 	pushpc[pushpcnum].arch=arch;
+	pushpc[pushpcnum].snespos_valid=snespos_valid;
 	pushpc[pushpcnum].snespos=snespos;
 	pushpc[pushpcnum].snesstart=startpos;
 	pushpc[pushpcnum].snesposreal=realsnespos;
@@ -934,6 +936,7 @@ static void push_pc()
 static void pop_pc()
 {
 	pushpcnum--;
+	snespos_valid=pushpc[pushpcnum].snespos_valid;
 	snespos=pushpc[pushpcnum].snespos;
 	startpos=pushpc[pushpcnum].snesstart;
 	realsnespos=pushpc[pushpcnum].snesposreal;
@@ -2129,8 +2132,8 @@ void assembleblock(const char * block, int& single_line_for_tracker)
 	}
 	else if (is0("pushpc"))
 	{
-		verifysnespos();
 		pushpc[pushpcnum].arch=arch;
+		pushpc[pushpcnum].snespos_valid=snespos_valid;
 		pushpc[pushpcnum].snespos=snespos;
 		pushpc[pushpcnum].snesstart=startpos;
 		pushpc[pushpcnum].snesposreal=realsnespos;
@@ -2156,7 +2159,7 @@ void assembleblock(const char * block, int& single_line_for_tracker)
 		realstartpos=pushpc[pushpcnum].snesstartreal;
 		freespaceid=pushpc[pushpcnum].freeid;
 		freespacestart=pushpc[pushpcnum].freest;
-		snespos_valid = true;
+		snespos_valid = pushpc[pushpcnum].snespos_valid;
 	}
 	else if (is0("pushbase"))
 	{

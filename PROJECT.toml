@@ -12,7 +12,7 @@ languages = ["cpp", "python"]
 build_system = "cmake"
 
 [links]
-github = "https://github.com/scawful/zAsar"
+github = "https://github.com/scawful/z3dk"
 
 [build]
 command = "cmake -B build && cmake --build build -j8"

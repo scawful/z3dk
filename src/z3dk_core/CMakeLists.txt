@@ -7,6 +7,7 @@ add_library(
   "${CMAKE_CURRENT_SOURCE_DIR}/emit.cc"
   "${CMAKE_CURRENT_SOURCE_DIR}/lint.cc"
   "${CMAKE_CURRENT_SOURCE_DIR}/opcode_table.cc"
+  "${CMAKE_CURRENT_SOURCE_DIR}/sha256.cc"
   "${CMAKE_CURRENT_SOURCE_DIR}/snes_knowledge_base.cc"
   "${CMAKE_CURRENT_SOURCE_DIR}/snes_diagnostics.cc"
 )

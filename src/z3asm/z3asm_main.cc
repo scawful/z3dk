@@ -11,6 +11,7 @@
 #include "z3dk_core/assembler.h"
 #include "z3dk_core/config.h"
 #include "z3dk_core/emit.h"
+#include "z3dk_core/sha256.h"
 #include "z3dk_core/lint.h"
 
 #ifdef _WIN32
@@ -401,6 +402,52 @@ std::vector<std::pair<std::string, std::string>> MergeDefines(
   return out;
 }
 
+// asar needs absolute paths, but its CLI writes paths under the working
+// directory relative. Outputs use this to match (.sym [source files], source
+// maps, hooks.json).
+std::string RelativeIfInsideCwd(const fs::path& path) {
+  std::error_code ec;
+  fs::path rel = fs::relative(path, fs::current_path(), ec);
+  if (ec || rel.empty() || *rel.begin() == "..") {
+    return path.lexically_normal().string();
+  }
+  return rel.generic_string();
+}
+
+// Rewrites absolute source paths under the working directory to relative
+// ones in the source map and in the WLA symbols [source files] section.
+void RelativizeSourcePaths(z3dk::AssembleResult* result) {
+  for (auto& file : result->source_map.files) {
+    if (fs::path(file.path).is_absolute()) {
+      file.path = RelativeIfInsideCwd(file.path);
+    }
+  }
+  if (result->wla_symbols.empty()) {
+    return;
+  }
+  std::istringstream in(result->wla_symbols);
+  std::ostringstream out;
+  std::string line;
+  bool in_files = false;
+  while (std::getline(in, line)) {
+    if (!line.empty() && line[0] == '[') {
+      in_files = line.rfind("[source files]", 0) == 0;
+    } else if (in_files) {
+      // "<id> <crc> <path>"
+      size_t first = line.find(' ');
+      size_t second = first == std::string::npos ? first : line.find(' ', first + 1);
+      if (second != std::string::npos) {
+        std::string path = line.substr(second + 1);
+        if (fs::path(path).is_absolute()) {
+          line = line.substr(0, second + 1) + RelativeIfInsideCwd(path);
+        }
+      }
+    }
+    out << line << '\n';
+  }
+  result->wla_symbols = out.str();
+}
+
 std::vector<std::string> ResolveIncludePaths(
     const std::vector<std::string>& paths, const fs::path& base_dir) {
   std::vector<std::string> out;
@@ -643,6 +690,8 @@ int main(int argc, const char* argv[]) {
   }
 
   z3dk::AssembleOptions assemble_options;
+  // Pass the main file relative to the working directory when possible, as
+  // the asar CLI does, so .sym [source files] and source maps stay relative.
   assemble_options.patch_path = asm_path.string();
   assemble_options.rom_data = std::move(rom_data);
   assemble_options.include_paths = std::move(include_paths);
@@ -676,6 +725,7 @@ int main(int argc, const char* argv[]) {
 
   z3dk::Assembler assembler;
   z3dk::AssembleResult result = assembler.Assemble(assemble_options);
+  RelativizeSourcePaths(&result);
 
   bool use_color = isatty(fileno(stderr));
   int total_errors = 0;
@@ -796,9 +846,19 @@ int main(int argc, const char* argv[]) {
                                                lint_success);
         break;
       }
-      case EmitTarget::Kind::kHooks:
-        contents = z3dk::HooksToJson(result, options.rom_path);
+      case EmitTarget::Kind::kHooks: {
+        // Identify the exact ROM bytes this run wrote, so consumers can
+        // reject hooks that do not belong to a given patched ROM.
+        std::string rom_sha256;
+        uint64_t rom_size = 0;
+        if (result.success && !options.rom_path.empty()) {
+          rom_sha256 = z3dk::Sha256Hex(result.rom_data);
+          rom_size = result.rom_data.size();
+        }
+        contents = z3dk::HooksToJson(result, options.rom_path, rom_sha256,
+                                     rom_size);
         break;
+      }
       case EmitTarget::Kind::kAnnotations:
         contents = z3dk::AnnotationsToJson(result);
         break;

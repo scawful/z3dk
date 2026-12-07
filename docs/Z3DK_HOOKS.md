@@ -11,8 +11,27 @@ like `z3disasm` can annotate patched regions during disassembly.
 z3asm my_patch.asm rom.sfc --emit=hooks.json
 ```
 
-The emitted hooks are derived from the assembled write blocks with the best
-available label + source map context.
+The emitted hooks come from the assembled write blocks, so code in disabled
+`if` branches or files that are not included never appears.
+
+How each entry is built:
+
+- **One entry per org.** A write block is split wherever a source line is the
+  first write after an `org` (same file, or an `org` followed by `incsrc`).
+- **Address** is the value written in the `org` (for example `$02C0C3`, not the
+  FastROM mirror `$82C0C3`). Simple sums like `org $0DB266+$22` are evaluated.
+- **Kind and target** come from the first statement: `jsl`/`jml`/`jsr`/`jmp`
+  with its operand, `data` for `db`/`dw`/`dl`/`dd`/`incbin`/`fill`/`pad`/`skip`,
+  otherwise `patch`. Macro-generated code falls back to the first opcode byte.
+- **Name** is `@hook name=`, else the target, else the label at the address,
+  else `hook_XXXXXX`.
+- **ABI data** comes from `@hook` keys and `@abi m8x8` / `@abi long` /
+  `@no_return` comments on the org line and up to 19 lines after it (stopping
+  at the next org). `jsl`/`jml` hooks inherit exit widths from entry widths.
+- **skip_abi** is true for `data`, `jmp`, `jml`, data-style labels, and unnamed
+  patches. Explicit entry widths set it back to false. `@hook skip_abi=` wins.
+- **Source** is relative to the working directory; **module** is its first
+  path component unless `@hook module=` is set.
 
 ## Format
 

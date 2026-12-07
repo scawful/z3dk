@@ -24,6 +24,7 @@ struct HookDirective {
   std::optional<int> expected_x;
   std::optional<int> expected_exit_m;
   std::optional<int> expected_exit_x;
+  std::optional<int> protected_size;
   std::optional<bool> skip_abi;
 };
 
@@ -193,6 +194,8 @@ HookDirective ParseHookDirective(std::string_view line) {
       directive.expected_exit_m = ParseInt(value);
     } else if (key == "expected_exit_x") {
       directive.expected_exit_x = ParseInt(value);
+    } else if (key == "protected_size") {
+      directive.protected_size = ParseInt(value);
     } else if (key == "skip_abi") {
       directive.skip_abi = ParseBool(value);
     }
@@ -481,6 +484,87 @@ std::string AnnotationsToJson(const AssembleResult& result) {
   return out.str();
 }
 
+std::vector<HookContract> ExtractHookContracts(const AssembleResult& result) {
+  std::vector<HookContract> contracts;
+
+  std::unordered_map<int, std::vector<SourceMapEntry>> entries_by_file;
+  for (const auto& entry : result.source_map.entries) {
+    entries_by_file[entry.file_id].push_back(entry);
+  }
+  for (auto& kv : entries_by_file) {
+    std::sort(kv.second.begin(), kv.second.end(),
+              [](const SourceMapEntry& a, const SourceMapEntry& b) {
+                if (a.line != b.line) {
+                  return a.line < b.line;
+                }
+                return a.address < b.address;
+              });
+  }
+
+  for (const auto& file : result.source_map.files) {
+    std::ifstream in(file.path);
+    if (!in.is_open()) {
+      continue;
+    }
+    std::vector<std::string> lines;
+    std::string line;
+    while (std::getline(in, line)) {
+      lines.push_back(line);
+    }
+
+    auto entries_it = entries_by_file.find(file.id);
+    for (size_t i = 0; i < lines.size(); ++i) {
+      HookDirective directive = ParseHookDirective(lines[i]);
+      if (!directive.present) {
+        continue;
+      }
+
+      std::optional<uint32_t> resolved_addr = ParseOrgAddress(lines[i]);
+      if (!resolved_addr.has_value()) {
+        // Check a few following lines for an `org $XXXXXX` right below a comment-only `@hook`.
+        const size_t max_lookahead = std::min(lines.size(), i + 8);
+        for (size_t j = i + 1; j < max_lookahead; ++j) {
+          std::string trimmed = Trim(lines[j]);
+          if (trimmed.empty() || trimmed[0] == ';') {
+            continue;
+          }
+          resolved_addr = ParseOrgAddress(trimmed);
+          break;
+        }
+      }
+      if (!resolved_addr.has_value() && entries_it != entries_by_file.end()) {
+        int line_num = static_cast<int>(i + 1);
+        for (const auto& entry : entries_it->second) {
+          if (entry.line >= line_num) {
+            resolved_addr = entry.address;
+            break;
+          }
+        }
+      }
+      if (!resolved_addr.has_value()) {
+        continue;
+      }
+
+      HookContract contract;
+      contract.address = *resolved_addr;
+      contract.name = !directive.name.empty() ? directive.name : directive.target;
+      contract.filename = file.path;
+      contract.line = static_cast<int>(i + 1);
+      if (directive.protected_size.has_value() && *directive.protected_size > 0) {
+        contract.protected_size = *directive.protected_size;
+      }
+      contract.expected_m = directive.expected_m;
+      contract.expected_x = directive.expected_x;
+      contract.expected_exit_m = directive.expected_exit_m;
+      contract.expected_exit_x = directive.expected_exit_x;
+      contract.skip_abi = directive.skip_abi;
+      contracts.push_back(std::move(contract));
+    }
+  }
+
+  return contracts;
+}
+
 std::string HooksToJson(const AssembleResult& result,
                         const std::string& rom_path) {
   std::unordered_map<uint32_t, std::string> label_index;
@@ -529,22 +613,36 @@ std::string HooksToJson(const AssembleResult& result,
     if (entries.empty()) {
       return {};
     }
-    auto it = std::upper_bound(entries.begin(), entries.end(), address,
-                               [](uint32_t addr, const SourceMapEntry& entry) {
-                                 return addr < entry.address;
-                               });
-    if (it == entries.begin()) {
+    auto lookup = [&](uint32_t target_addr) -> const SourceMapEntry* {
+      auto it = std::upper_bound(entries.begin(), entries.end(), target_addr,
+                                 [](uint32_t addr, const SourceMapEntry& entry) {
+                                   return addr < entry.address;
+                                 });
+      if (it == entries.begin()) {
+        return nullptr;
+      }
+      --it;
+      return &(*it);
+    };
+
+    const SourceMapEntry* matched = lookup(address);
+    if (!matched || ((matched->address & 0xFF0000) != (address & 0xFF0000))) {
+      const SourceMapEntry* mirrored = lookup(address ^ 0x800000u);
+      if (mirrored && ((mirrored->address & 0xFF0000) == ((address ^ 0x800000u) & 0xFF0000))) {
+        matched = mirrored;
+      }
+    }
+    if (!matched) {
       return {};
     }
-    --it;
-    auto file_it = file_index.find(it->file_id);
+    auto file_it = file_index.find(matched->file_id);
     if (file_it == file_index.end()) {
       return {};
     }
     SourceLoc loc;
     loc.path = file_it->second;
-    loc.file_id = it->file_id;
-    loc.line = it->line;
+    loc.file_id = matched->file_id;
+    loc.line = matched->line;
     return loc;
   };
 
@@ -637,6 +735,9 @@ std::string HooksToJson(const AssembleResult& result,
     }
     if (directive.expected_exit_x.has_value()) {
       out << ",\"expected_exit_x\":" << *directive.expected_exit_x;
+    }
+    if (directive.protected_size.has_value()) {
+      out << ",\"protected_size\":" << *directive.protected_size;
     }
     if (directive.skip_abi.has_value()) {
       out << ",\"skip_abi\":" << (*directive.skip_abi ? "true" : "false");

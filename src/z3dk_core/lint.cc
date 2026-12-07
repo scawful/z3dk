@@ -9,6 +9,7 @@
 #include <string_view>
 #include <unordered_map>
 
+#include "z3dk_core/emit.h"
 #include "z3dk_core/opcode_table.h"
 
 namespace z3dk {
@@ -226,6 +227,98 @@ LintResult RunLint(const AssembleResult& result, const LintOptions& options) {
           message += buf;
           AddDiagnostic(&out, DiagnosticSeverity::kError, message, start, sources);
         }
+      }
+    }
+  }
+
+  // Hook protected_size contract enforcement (Z3DK-4)
+  if (options.check_hook_protected_size) {
+    std::vector<HookContract> contracts = ExtractHookContracts(result);
+    for (const auto& hook : options.known_hooks) {
+      if (hook.protected_size > 0) {
+        HookContract c;
+        c.address = hook.address;
+        c.name = hook.name;
+        c.protected_size = hook.protected_size;
+        contracts.push_back(std::move(c));
+      }
+    }
+
+    auto resolve_in_block = [](uint32_t addr, uint32_t blk_start,
+                               uint32_t blk_end) -> std::optional<uint32_t> {
+      if (addr >= blk_start && addr < blk_end) {
+        return addr;
+      }
+      uint32_t mirrored = addr ^ 0x800000u;
+      if (mirrored >= blk_start && mirrored < blk_end) {
+        return mirrored;
+      }
+      return std::nullopt;
+    };
+
+    for (const auto& contract : contracts) {
+      if (contract.protected_size <= 0) {
+        continue;
+      }
+      for (const auto& block : result.written_blocks) {
+        if (block.num_bytes <= 0) {
+          continue;
+        }
+        uint32_t blk_start = static_cast<uint32_t>(block.snes_offset);
+        uint32_t blk_end = blk_start + static_cast<uint32_t>(block.num_bytes);
+        auto eff_hook = resolve_in_block(contract.address, blk_start, blk_end);
+        if (!eff_hook.has_value()) {
+          continue;
+        }
+
+        // If another distinct @hook contract starts at or after eff_hook + protected_size
+        // inside the same merged written block, cap the block end at that next hook so
+        // adjacent back-to-back hooks do not falsely fail each other.
+        uint32_t capped_end = blk_end;
+        uint32_t allowed_end = *eff_hook + static_cast<uint32_t>(contract.protected_size);
+        for (const auto& other : contracts) {
+          if (&other == &contract) {
+            continue;
+          }
+          auto eff_other = resolve_in_block(other.address, blk_start, blk_end);
+          if (eff_other.has_value() && *eff_other >= allowed_end && *eff_other < capped_end) {
+            capped_end = *eff_other;
+          }
+        }
+
+        uint32_t written = capped_end - *eff_hook;
+        if (written > static_cast<uint32_t>(contract.protected_size)) {
+          uint32_t overflow = written - static_cast<uint32_t>(contract.protected_size);
+          uint32_t limit_last = contract.address + static_cast<uint32_t>(contract.protected_size) - 1;
+          char buf[256];
+          if (!contract.name.empty()) {
+            std::snprintf(
+                buf, sizeof(buf),
+                "Hook '%s' at $%06X wrote %u bytes, exceeding protected_size=%d "
+                "(overflow by %u byte(s) past $%06X)",
+                contract.name.c_str(), contract.address, written,
+                contract.protected_size, overflow, limit_last);
+          } else {
+            std::snprintf(
+                buf, sizeof(buf),
+                "Hook at $%06X wrote %u bytes, exceeding protected_size=%d "
+                "(overflow by %u byte(s) past $%06X)",
+                contract.address, written, contract.protected_size, overflow,
+                limit_last);
+          }
+          Diagnostic diag;
+          diag.severity = DiagnosticSeverity::kError;
+          diag.message = buf;
+          if (!contract.filename.empty()) {
+            diag.filename = contract.filename;
+            diag.line = contract.line;
+            diag.column = 1;
+            out.diagnostics.push_back(std::move(diag));
+          } else {
+            AddDiagnostic(&out, DiagnosticSeverity::kError, buf, contract.address, sources);
+          }
+        }
+        break;
       }
     }
   }

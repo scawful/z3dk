@@ -20,7 +20,7 @@ import json
 import re
 import subprocess
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
@@ -28,7 +28,7 @@ from typing import Optional
 # Import from static_analyzer
 from static_analyzer import (
     RegisterState, HookInfo, AnalysisDiagnostic, AnalysisResult,
-    StateTracker, parse_sym_file, snes_to_pc, pc_to_snes
+    StateTracker, get_operand_size, parse_sym_file, snes_to_pc, pc_to_snes
 )
 
 LONG_ENTRY_RE = re.compile(r'(FullLongEntry|_LongEntry|_Long)$')
@@ -95,6 +95,15 @@ HOOK_TARGET_OWNER_ALLOWLIST = {
     "PutRollerBeneathLink",
     "DontTeleportWithoutFlippers",
     "Palette_ArmorAndGloves",
+}
+
+# Non-returning, tail-dispatch, or mid-routine vanilla labels exempt from hook ABI
+# return-state checks when hooks.json does not explicitly annotate them.
+NON_RETURNING_HOOK_NAMES = {
+    "Reset",
+    "JumpTableLocal",
+    "JumpTableLocal_Guard",
+    "APU_SyncWait",
 }
 
 # ALTTP vanilla routines that expect specific states
@@ -539,7 +548,56 @@ def compare_hook_entry_states(
     return drift
 
 
-def analyze_oracle_rom(rom_path: Path, sym_path: Optional[Path] = None, hooks_path: Optional[Path] = None) -> OracleAnalysisResult:
+def load_sourcemap_code_ranges(sourcemap_path: Path) -> list[tuple[int, int]]:
+    """Load sorted (pc_start, pc_end) 65816 code ranges from z3asm sourcemap.json."""
+    try:
+        data = json.loads(sourcemap_path.read_text())
+    except Exception:
+        return []
+
+    raw_ranges = data.get("code_ranges")
+    if raw_ranges is None:
+        raw_ranges = [s for s in data.get("spans", []) if s.get("kind") == "code"]
+
+    ranges: list[tuple[int, int]] = []
+    for entry in raw_ranges or []:
+        if not isinstance(entry, dict):
+            continue
+        size = entry.get("size")
+        pc_start_raw = entry.get("pc_start")
+        start_raw = entry.get("start")
+        end_raw = entry.get("end")
+
+        pc_start: Optional[int] = None
+        if pc_start_raw is not None:
+            pc_start = int(pc_start_raw, 0) if isinstance(pc_start_raw, str) else int(pc_start_raw)
+        elif start_raw is not None:
+            snes_start = int(start_raw, 0) if isinstance(start_raw, str) else int(start_raw)
+            pc_start = snes_to_pc(snes_start, 'lorom')
+
+        if pc_start is None or pc_start < 0:
+            continue
+
+        if size is None and start_raw is not None and end_raw is not None:
+            snes_start = int(start_raw, 0) if isinstance(start_raw, str) else int(start_raw)
+            snes_end = int(end_raw, 0) if isinstance(end_raw, str) else int(end_raw)
+            size = snes_end - snes_start
+
+        if size is None or int(size) <= 0:
+            continue
+
+        ranges.append((pc_start, pc_start + int(size)))
+
+    ranges.sort()
+    return ranges
+
+
+def analyze_oracle_rom(
+    rom_path: Path,
+    sym_path: Optional[Path] = None,
+    hooks_path: Optional[Path] = None,
+    sourcemap_path: Optional[Path] = None,
+) -> OracleAnalysisResult:
     """Analyze an Oracle of Secrets ROM."""
 
     # Read ROM
@@ -549,6 +607,11 @@ def analyze_oracle_rom(rom_path: Path, sym_path: Optional[Path] = None, hooks_pa
     labels = {}
     if sym_path and sym_path.exists():
         labels = parse_sym_file(sym_path)
+
+    # Load code ranges from sourcemap.json when provided
+    code_ranges: Optional[list[tuple[int, int]]] = None
+    if sourcemap_path and sourcemap_path.exists():
+        code_ranges = load_sourcemap_code_ranges(sourcemap_path)
 
     # Load hooks from JSON if available, otherwise use built-in
     hooks_to_analyze = KNOWN_HOOKS
@@ -596,7 +659,9 @@ def analyze_oracle_rom(rom_path: Path, sym_path: Optional[Path] = None, hooks_pa
     sprite_table_overflow = find_sprite_table_overflow(rom_data)
     hook_target_owner_issues = check_hook_target_ownership(hooks_path, sym_path, labels)
     phb_plb_issues = check_phb_plb_pairing(rom_data, tracker, labels)
-    jsl_target_issues = check_jsl_targets(rom_data, labels)
+    jsl_target_issues = check_jsl_targets(
+        rom_data, labels, code_ranges=code_ranges, tracker=tracker
+    )
     rtl_rts_issues = check_rtl_rts_consistency(tracker, labels)
 
     return OracleAnalysisResult(
@@ -718,14 +783,16 @@ def check_hook_abi(
     """Validate hook ABI expectations at return points."""
     issues = []
 
-    for addr, name, _exp_m, _exp_x, _note in hooks:
+    for addr, hook_name, _exp_m, _exp_x, _note in hooks:
         meta = (hook_meta or {}).get(addr, {})
         if meta.get('skip_abi') or meta.get('kind') in ('data', 'patch', 'jmp', 'jml'):
             continue
-        name = meta.get('name', '')
+        name = meta.get('name') or hook_name or ''
         if name.startswith('hook_') or name.startswith('.') or name.startswith('$'):
             continue
         label = labels.get(addr, f"${addr:06X}")
+        if name in NON_RETURNING_HOOK_NAMES or label in NON_RETURNING_HOOK_NAMES:
+            continue
         return_states = tracker.return_states.get(addr, [])
         if not return_states:
             issues.append({
@@ -739,22 +806,26 @@ def check_hook_abi(
         expected_exit = exit_expectations.get(addr)
 
         for ret_addr, ret_state in return_states:
-            if ret_state.m_flag is None:
-                issues.append({
-                    'severity': 'warning',
-                    'message': f"Hook '{name}' exit M flag unknown at ${ret_addr:06X}",
-                    'address': ret_addr,
-                    'context': {'hook': label, 'state': str(ret_state)},
-                })
-            if ret_state.x_flag is None:
-                issues.append({
-                    'severity': 'warning',
-                    'message': f"Hook '{name}' exit X flag unknown at ${ret_addr:06X}",
-                    'address': ret_addr,
-                    'context': {'hook': label, 'state': str(ret_state)},
-                })
+            ret_opcode = ret_state.stack_ops[-1].opcode if ret_state.stack_ops else None
+            # RTI restores caller P from the hardware interrupt stack frame, so
+            # unknown M/X after RTI is expected and not an ABI violation.
+            if ret_opcode != 'RTI':
+                if ret_state.m_flag is None:
+                    issues.append({
+                        'severity': 'warning',
+                        'message': f"Hook '{name}' exit M flag unknown at ${ret_addr:06X}",
+                        'address': ret_addr,
+                        'context': {'hook': label, 'state': str(ret_state)},
+                    })
+                if ret_state.x_flag is None:
+                    issues.append({
+                        'severity': 'warning',
+                        'message': f"Hook '{name}' exit X flag unknown at ${ret_addr:06X}",
+                        'address': ret_addr,
+                        'context': {'hook': label, 'state': str(ret_state)},
+                    })
 
-            if expected_exit:
+            if expected_exit and ret_opcode != 'RTI':
                 exit_issues = []
                 if expected_exit.m_flag is not None and ret_state.m_flag is not None:
                     if expected_exit.m_flag != ret_state.m_flag:
@@ -785,8 +856,20 @@ def check_hook_abi(
                 counts = {}
                 for op in local_ops:
                     counts[op.opcode] = counts.get(op.opcode, 0) + 1
+                # Count PHK alongside PHB for DBR balance (e.g. PHB : PHK : PLB ... PLB).
+                bank_pushes = counts.get("PHB", 0) + counts.get("PHK", 0)
+                bank_pulls = counts.get("PLB", 0)
+                if bank_pushes != bank_pulls:
+                    issues.append({
+                        'severity': 'warning',
+                        'message': (
+                            f"Hook '{name}' exit PHB/PLB imbalance at ${ret_addr:06X}: "
+                            f"pushes={bank_pushes}, pulls={bank_pulls}"
+                        ),
+                        'address': ret_addr,
+                        'context': {'hook': label, 'pair': "PHB/PLB"},
+                    })
                 pairs = [
-                    ("PHB", "PLB"),
                     ("PHD", "PLD"),
                     ("PHP", "PLP"),
                 ]
@@ -1275,11 +1358,11 @@ def check_phb_plb_pairing(
             if not ret_state.stack_ops:
                 continue
 
-            # Count PHB and PLB in this routine's stack ops (skip call/return ops)
+            # Count PHB/PHK and PLB in this routine's stack ops (skip call/return ops)
             phb_count = 0
             plb_count = 0
             for op in ret_state.stack_ops:
-                if op.opcode == 'PHB':
+                if op.opcode in ('PHB', 'PHK'):
                     phb_count += 1
                 elif op.opcode == 'PLB':
                     plb_count += 1
@@ -1308,13 +1391,18 @@ def check_phb_plb_pairing(
 def check_jsl_targets(
     rom_data: bytes,
     labels: dict[int, str],
+    code_ranges: Optional[list[tuple[int, int]]] = None,
+    tracker: Optional[StateTracker] = None,
 ) -> list[dict]:
     """Validate JSL targets that point into Oracle banks.
 
-    For each JSL instruction (0x22) in the ROM that targets an Oracle bank
-    (banks $30-$3F based on the LoROM mapping), verify the target address
-    exists in the symbol table (labels dict). Report warnings for JSL
-    targets that are not in the symbol table (potential typos / dead code).
+    For each JSL instruction (0x22) in 65816 code that targets an Oracle bank
+    (banks $30-$3F based on LoROM mapping, with bit 15 set so offset is $8000-$FFFF),
+    verify the target address exists in the symbol table (labels dict).
+
+    When ``code_ranges`` (from ``z3asm --emit=sourcemap.json``) is supplied,
+    scanning is restricted strictly to those PC ranges so raw ``0x22`` bytes in
+    ``incbin``/GFX/table data spans are never misclassified as JSL opcodes.
     """
     if not labels:
         # No symbols available; skip to avoid warning spam on every JSL.
@@ -1325,35 +1413,77 @@ def check_jsl_targets(
     oracle_bank_lo = 0x30
     oracle_bank_hi = 0x3F
 
-    for pc in range(len(rom_data) - 3):
-        if rom_data[pc] != 0x22:  # JSL
-            continue
+    # Collect known operand PC offsets from decoded instructions so we never
+    # misinterpret an operand byte (e.g. `LDA $22` -> `A5 22`) as a JSL opcode.
+    operand_pcs: set[int] = set()
+    if tracker is not None:
+        for visited_addr, state in tracker.visited.items():
+            inst_pc = snes_to_pc(visited_addr, 'lorom')
+            if inst_pc < 0 or inst_pc >= len(rom_data):
+                continue
+            opcode = rom_data[inst_pc]
+            m_width = 1 if state.m_flag is not False else 2
+            x_width = 1 if state.x_flag is not False else 2
+            op_size = get_operand_size(opcode, m_width, x_width)
+            for delta in range(1, op_size + 1):
+                operand_pcs.add(inst_pc + delta)
 
-        target = rom_data[pc + 1] | (rom_data[pc + 2] << 8) | (rom_data[pc + 3] << 16)
-        target_bank = (target >> 16) & 0xFF
+    if code_ranges is not None:
+        scan_ranges = code_ranges
+    else:
+        # Without sourcemap.json, skip high banks ($40+) that contain no visited
+        # code or labels (e.g. GFX/data banks $77/$79/$7A/$FE), while keeping
+        # all low LoROM code banks ($00-$3F) and any labeled/visited banks.
+        known_code_banks: set[int] = set(range(0x00, 0x40))
+        for addr in labels:
+            known_code_banks.add((addr >> 16) & 0x7F)
+        if tracker is not None:
+            for addr in tracker.visited:
+                known_code_banks.add((addr >> 16) & 0x7F)
+        bank_size = 0x8000
+        num_banks = (len(rom_data) + bank_size - 1) // bank_size
+        scan_ranges = []
+        for bank in range(num_banks):
+            if bank in known_code_banks:
+                start = bank * bank_size
+                end = min(len(rom_data), start + bank_size)
+                scan_ranges.append((start, end))
 
-        # Only check targets in Oracle banks
-        if target_bank < oracle_bank_lo or target_bank > oracle_bank_hi:
-            continue
+    for pc_start, pc_end in scan_ranges:
+        limit = min(pc_end, len(rom_data)) - 3
+        for pc in range(max(0, pc_start), limit):
+            if rom_data[pc] != 0x22:  # JSL
+                continue
+            if pc in operand_pcs:
+                continue
 
-        # Check if the target is known in the symbol table
-        if target not in labels:
-            src_addr = pc_to_snes(pc, 'lorom')
-            src_label = labels.get(src_addr, f"${src_addr:06X}")
-            issues.append({
-                'severity': 'warning',
-                'message': (
-                    f"JSL at {src_label} targets ${target:06X} "
-                    f"(Oracle bank ${target_bank:02X}) "
-                    f"but no symbol found — possible typo or dead code"
-                ),
-                'address': src_addr,
-                'context': {
-                    'target': f"${target:06X}",
-                    'target_bank': f"${target_bank:02X}",
-                    'source': src_label,
-                }
-            })
+            target = rom_data[pc + 1] | (rom_data[pc + 2] << 8) | (rom_data[pc + 3] << 16)
+            target_bank = (target >> 16) & 0xFF
+
+            # Only check targets in Oracle banks with valid LoROM ROM offset (bit 15 set)
+            if target_bank < oracle_bank_lo or target_bank > oracle_bank_hi:
+                continue
+            if (target & 0x8000) == 0:
+                continue
+
+            # Check if the target is known in the symbol table
+            if target not in labels:
+                src_addr = pc_to_snes(pc, 'lorom')
+                src_label = labels.get(src_addr, f"${src_addr:06X}")
+                issues.append({
+                    'severity': 'warning',
+                    'message': (
+                        f"JSL at {src_label} targets ${target:06X} "
+                        f"(Oracle bank ${target_bank:02X}) "
+                        f"but no symbol found — possible typo or dead code"
+                    ),
+                    'address': src_addr,
+                    'context': {
+                        'target': f"${target:06X}",
+                        'target_bank': f"${target_bank:02X}",
+                        'source': src_label,
+                    }
+                })
 
     return issues
 
@@ -1590,6 +1720,119 @@ def scan_for_recent_changes(rom_path: Path, baseline_rom_path: Optional[Path] = 
     return changes
 
 
+def diagnostic_fingerprint(diag: dict) -> str:
+    """Return a deterministic fingerprint string for baseline ratcheting."""
+    severity = diag.get('severity', 'warning')
+    addr = int(diag.get('address', 0))
+    msg = str(diag.get('message', ''))
+    return f"{severity}:${addr:06X}:{msg}"
+
+
+def build_baseline_payload(diags: list[dict]) -> dict:
+    """Serialize current diagnostics into a deterministic ratchet baseline JSON."""
+    errors = sorted(
+        [
+            {
+                'address': f"0x{int(d.get('address', 0)):06X}",
+                'message': str(d.get('message', '')),
+                'fingerprint': diagnostic_fingerprint(d),
+            }
+            for d in diags
+            if d.get('severity') == 'error'
+        ],
+        key=lambda item: item['fingerprint'],
+    )
+    warnings = sorted(
+        [
+            {
+                'address': f"0x{int(d.get('address', 0)):06X}",
+                'message': str(d.get('message', '')),
+                'fingerprint': diagnostic_fingerprint(d),
+            }
+            for d in diags
+            if d.get('severity') == 'warning'
+        ],
+        key=lambda item: item['fingerprint'],
+    )
+    return {
+        'version': 1,
+        'counts': {
+            'errors': len(errors),
+            'warnings': len(warnings),
+        },
+        'errors': errors,
+        'warnings': warnings,
+    }
+
+
+def _baseline_fingerprints(entries: list) -> Counter:
+    counts: Counter = Counter()
+    for item in entries or []:
+        if isinstance(item, str):
+            counts[item] += 1
+        elif isinstance(item, dict) and 'fingerprint' in item:
+            counts[str(item['fingerprint'])] += 1
+    return counts
+
+
+def compare_against_baseline(diags: list[dict], baseline: dict) -> dict:
+    """Compare current diagnostics against a saved ratchet baseline payload."""
+    base_err_counts = _baseline_fingerprints(baseline.get('errors', []))
+    base_warn_counts = _baseline_fingerprints(baseline.get('warnings', []))
+
+    cur_errors = [d for d in diags if d.get('severity') == 'error']
+    cur_warnings = [d for d in diags if d.get('severity') == 'warning']
+
+    cur_err_counts = Counter(diagnostic_fingerprint(d) for d in cur_errors)
+    cur_warn_counts = Counter(diagnostic_fingerprint(d) for d in cur_warnings)
+
+    remaining_err = Counter(base_err_counts)
+    new_error_diags: list[dict] = []
+    for d in cur_errors:
+        fp = diagnostic_fingerprint(d)
+        if remaining_err[fp] > 0:
+            remaining_err[fp] -= 1
+        else:
+            new_error_diags.append(d)
+
+    remaining_warn = Counter(base_warn_counts)
+    new_warning_diags: list[dict] = []
+    for d in cur_warnings:
+        fp = diagnostic_fingerprint(d)
+        if remaining_warn[fp] > 0:
+            remaining_warn[fp] -= 1
+        else:
+            new_warning_diags.append(d)
+
+    resolved_errors = sum((base_err_counts - cur_err_counts).values())
+    resolved_warnings = sum((base_warn_counts - cur_warn_counts).values())
+
+    return {
+        'baseline_errors': sum(base_err_counts.values()),
+        'current_errors': len(cur_errors),
+        'new_errors': len(new_error_diags),
+        'resolved_errors': resolved_errors,
+        'baseline_warnings': sum(base_warn_counts.values()),
+        'current_warnings': len(cur_warnings),
+        'new_warnings': len(new_warning_diags),
+        'resolved_warnings': resolved_warnings,
+        'new_error_diagnostics': new_error_diags,
+        'new_warning_diagnostics': new_warning_diags,
+    }
+
+
+def _is_json_baseline_path(path: Path) -> bool:
+    if path.suffix.lower() == '.json':
+        return True
+    if path.exists():
+        try:
+            head = path.read_bytes()[:64].lstrip()
+            return head.startswith(b'{')
+        except OSError:
+            return False
+    return False
+
+
 # =============================================================================
 # CLI
 # =============================================================================
@@ -1606,8 +1849,14 @@ def main():
                        help=f'Symbol file (default: {DEFAULT_SYM})')
     parser.add_argument('--hooks', type=Path, default=DEFAULT_HOOKS,
                        help=f'Hooks manifest JSON (default: {DEFAULT_HOOKS})')
+    parser.add_argument('--sourcemap', type=Path, default=None,
+                       help='z3asm sourcemap.json (restricts JSL scanning to 65816 code_ranges)')
     parser.add_argument('--baseline', type=Path,
-                       help='Baseline ROM for change detection')
+                       help='Ratchet baseline JSON (*.json, exits 0 if new_errors==0) or baseline ROM (*.sfc) for change detection')
+    parser.add_argument('--baseline-json', type=Path, default=None,
+                       help='Explicit ratchet baseline JSON (allows combining with ROM --baseline)')
+    parser.add_argument('--write-baseline', type=Path, default=None,
+                       help='Write current diagnostics ratchet baseline JSON to PATH and exit 0')
     parser.add_argument('--compare-hooks', action='store_true',
                        help='Compare hook entry states against baseline ROM')
     parser.add_argument('--check-hooks', action='store_true',
@@ -1647,12 +1896,30 @@ def main():
         print(f"Error: ROM not found: {args.rom}", file=sys.stderr)
         return 1
 
+    if args.sourcemap is not None and not args.sourcemap.exists():
+        print(f"Error: sourcemap not found: {args.sourcemap}", file=sys.stderr)
+        return 1
+
+    # Distinguish diagnostic ratchet baseline JSON from legacy baseline ROM path
+    baseline_json_path: Optional[Path] = args.baseline_json
+    baseline_rom_path: Optional[Path] = None
+    if args.baseline is not None:
+        if baseline_json_path is None and _is_json_baseline_path(args.baseline):
+            baseline_json_path = args.baseline
+        else:
+            baseline_rom_path = args.baseline
+
+    if baseline_json_path is not None and not baseline_json_path.exists():
+        print(f"Error: baseline JSON not found: {baseline_json_path}", file=sys.stderr)
+        return 1
+
     # Run analysis
     print(f"Analyzing: {args.rom}", file=sys.stderr)
     result = analyze_oracle_rom(
         args.rom,
         sym_path=args.sym if args.sym.exists() else None,
-        hooks_path=args.hooks if args.hooks.exists() else None
+        hooks_path=args.hooks if args.hooks.exists() else None,
+        sourcemap_path=args.sourcemap,
     )
 
     if args.check_jsl_targets and not result.base_result.labels:
@@ -1700,15 +1967,15 @@ def main():
     if args.check_rtl_rts or not any_filter:
         all_diags.extend(result.rtl_rts_issues)
 
-    # Add change detection if baseline provided
-    if args.baseline:
-        changes = scan_for_recent_changes(args.rom, args.baseline)
+    # Add change detection if a baseline ROM was provided
+    if baseline_rom_path:
+        changes = scan_for_recent_changes(args.rom, baseline_rom_path)
         all_diags.extend(changes)
 
         if args.compare_hooks:
             try:
                 patched_rom = args.rom.read_bytes()
-                baseline_rom = args.baseline.read_bytes()
+                baseline_rom = baseline_rom_path.read_bytes()
                 # Reuse hooks list from analysis (addresses only)
                 hooks_for_compare = result.hooks or KNOWN_HOOKS
                 hook_drift = compare_hook_entry_states(
@@ -1727,6 +1994,7 @@ def main():
                 })
 
     # Apply --diff filter: restrict diagnostics to changed files only
+    changed_files: list[str] = []
     if args.diff:
         diff_project_root = args.project_root or ORACLE_DIR
         changed_files = _get_changed_asm_files(diff_project_root)
@@ -1740,12 +2008,35 @@ def main():
         else:
             print("Diff mode: no changed ASM files found, showing all diagnostics", file=sys.stderr)
 
+    # Write ratchet baseline if requested
+    if args.write_baseline is not None:
+        baseline_payload = build_baseline_payload(all_diags)
+        args.write_baseline.parent.mkdir(parents=True, exist_ok=True)
+        args.write_baseline.write_text(json.dumps(baseline_payload, indent=2) + "\n")
+        print(
+            f"Wrote baseline to {args.write_baseline} "
+            f"({baseline_payload['counts']['errors']} errors, "
+            f"{baseline_payload['counts']['warnings']} warnings)",
+            file=sys.stderr,
+        )
+
+    ratchet: Optional[dict] = None
+    if baseline_json_path is not None:
+        baseline_data = json.loads(baseline_json_path.read_text())
+        ratchet = compare_against_baseline(all_diags, baseline_data)
+
+    errors = [d for d in all_diags if d.get('severity') == 'error']
+    warnings = [d for d in all_diags if d.get('severity') == 'warning']
+    infos = [d for d in all_diags if d.get('severity') == 'info']
+
     # Output
     if args.json:
         output = {
             'rom': str(args.rom),
             'diagnostics': all_diags,
             'summary': {
+                'errors': len(errors),
+                'warnings': len(warnings),
                 'hook_violations': len(result.hook_violations),
                 'mx_mismatches': len(result.mx_mismatches),
                 'potential_hangs': len(result.potential_hangs),
@@ -1762,21 +2053,20 @@ def main():
         }
         if args.diff:
             output['diff_mode'] = True
-            output['changed_files'] = changed_files if args.diff else []
+            output['changed_files'] = changed_files
+        if ratchet is not None:
+            output['ratchet'] = ratchet
         print(json.dumps(output, indent=2))
     else:
         print(f"\nOracle of Secrets Static Analysis")
         print("=" * 60)
         print(f"ROM: {args.rom}")
         print(f"Hooks checked: {len(result.hooks) or len(KNOWN_HOOKS)}")
+        if args.sourcemap:
+            print(f"Sourcemap: {args.sourcemap}")
         if args.diff:
             print(f"Diff mode: filtering to changed files only")
         print()
-
-        # Group by severity
-        errors = [d for d in all_diags if d.get('severity') == 'error']
-        warnings = [d for d in all_diags if d.get('severity') == 'warning']
-        infos = [d for d in all_diags if d.get('severity') == 'info']
 
         if errors:
             print(f"ERRORS ({len(errors)}):")
@@ -1814,7 +2104,7 @@ def main():
         # Summary
         print("=" * 60)
         print(f"Total: {len(errors)} errors, {len(warnings)} warnings, {len(infos)} info")
-        if args.compare_hooks and args.baseline:
+        if args.compare_hooks and baseline_rom_path:
             print(f"Hook state drift warnings: {len(result.hook_state_drift)}")
         if args.check_abi:
             print(f"Hook ABI issues: {len(result.hook_abi_issues)}")
@@ -1831,20 +2121,43 @@ def main():
         if args.check_rtl_rts or result.rtl_rts_issues:
             print(f"RTL/RTS consistency issues: {len(result.rtl_rts_issues)}")
 
+        if ratchet is not None:
+            print(
+                f"Baseline ratchet (errors): baseline={ratchet['baseline_errors']}, "
+                f"current={ratchet['current_errors']}, "
+                f"new={ratchet['new_errors']}, "
+                f"resolved={ratchet['resolved_errors']}"
+            )
+            print(
+                f"Baseline ratchet (warnings): baseline={ratchet['baseline_warnings']}, "
+                f"current={ratchet['current_warnings']}, "
+                f"new={ratchet['new_warnings']}, "
+                f"resolved={ratchet['resolved_warnings']}"
+            )
+            if ratchet['new_error_diagnostics']:
+                print("\nNEW ERRORS (exceeding baseline):")
+                for d in ratchet['new_error_diagnostics']:
+                    addr = d.get('address', 0)
+                    print(f"  [NEW ERROR] ${addr:06X}: {d['message']}")
+
+    if args.write_baseline is not None and ratchet is None:
+        return 0
+
+    if ratchet is not None:
+        if ratchet['new_errors'] > 0:
+            return 1
+        if args.strict and ratchet['new_warnings'] > 0:
+            return 1
+        return 0
+
+    if not args.json:
         if errors:
             return 1
-
-        # --strict: treat warnings as errors
         if args.strict and warnings:
             print(f"\n--strict: {len(warnings)} warning(s) treated as errors", file=sys.stderr)
             return 1
-
-    # --strict in JSON mode: still exit 1 on warnings
-    if args.json and args.strict:
-        warnings = [d for d in all_diags if d.get('severity') == 'warning']
-        errors = [d for d in all_diags if d.get('severity') == 'error']
-        if errors or warnings:
-            return 1
+    elif args.strict and (errors or warnings):
+        return 1
 
     return 0
 

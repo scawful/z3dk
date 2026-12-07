@@ -230,7 +230,24 @@ LintResult RunLint(const AssembleResult& result, const LintOptions& options) {
     }
   }
 
-  for (const auto& block : result.written_blocks) {
+  std::vector<WrittenBlock> code_blocks;
+  if (!result.source_map.spans.empty()) {
+    code_blocks.reserve(result.source_map.spans.size());
+    for (const auto& span : result.source_map.spans) {
+      if (span.kind != SpanKind::kCode || span.num_bytes <= 0) {
+        continue;
+      }
+      WrittenBlock block;
+      block.pc_offset = span.pc_offset;
+      block.snes_offset = static_cast<int>(span.snes_offset);
+      block.num_bytes = span.num_bytes;
+      code_blocks.push_back(block);
+    }
+  } else {
+    code_blocks = result.written_blocks;
+  }
+
+  for (const auto& block : code_blocks) {
     if (block.num_bytes <= 0) {
       continue;
     }

@@ -693,6 +693,13 @@ EXPORT const struct writtenblockdata * asar_getwrittenblocks(int * count)
 	return writtenblocks;
 }
 
+EXPORT const struct z3dk_rom_span * z3dk_getromspans(int * count)
+{
+	const autoarray<z3dk_rom_span>& spans = get_rom_spans();
+	*count = spans.count;
+	return spans;
+}
+
 /* $EXPORT$
  * Get the mapper currently used by Asar.
  */

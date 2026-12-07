@@ -645,6 +645,7 @@ void reseteverything()
 	reset_source_file_cache();
 
 	writtenblocks.reset();
+	reset_rom_spans();
 
 	optimizeforbank=-1;
 	optimize_dp = optimize_dp_flag::ALWAYS;

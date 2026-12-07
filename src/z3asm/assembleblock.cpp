@@ -34,6 +34,17 @@ static bool in_struct = false;
 static bool in_sub_struct = false;
 static bool static_struct = false;
 static bool in_spcblock = false;
+static bool current_write_is_code = false;
+
+struct ScopedWriteKind {
+	bool prev;
+	explicit ScopedWriteKind(bool is_code) : prev(current_write_is_code) {
+		current_write_is_code = is_code;
+	}
+	~ScopedWriteKind() {
+		current_write_is_code = prev;
+	}
+};
 
 assocarr<snes_struct> structs;
 
@@ -181,6 +192,7 @@ inline void write1_65816(unsigned int num)
 			asar_throw_error(2, error_type_block, error_id_snes_address_doesnt_map_to_rom, hex((unsigned int)realsnespos, 6).data());
 		}
 		writeromdata_byte(pcpos, (unsigned char)num, freespaceid != 0);
+		record_rom_span(pcpos, realsnespos & 0xFFFFFF, 1, current_write_is_code);
 		if (pcpos>=romlen) {
 			if(pcpos - romlen > 0) writeromdata_bytes(romlen, freespacebyte, pcpos - romlen, false);
 			romlen=pcpos+1;
@@ -211,7 +223,10 @@ void write1_pick(unsigned int num)
 static bool asblock_pick(char** word, int numwords)
 {
 	if (arch==arch_spc700 || in_spcblock) return asblock_spc700(word, numwords);
-	if (arch==arch_65816) return asblock_65816(word, numwords);
+	if (arch==arch_65816) {
+		ScopedWriteKind code_scope(true);
+		return asblock_65816(word, numwords);
+	}
 	if (arch==arch_superfx) return asblock_superfx(word, numwords);
 	return true;
 }
@@ -704,6 +719,8 @@ void initstuff()
 
 	extern AddressToLineMapping addressToLineMapping;
 	addressToLineMapping.reset();
+	reset_rom_spans();
+	current_write_is_code = false;
 
 	push_warnings(false);
 
@@ -1893,18 +1910,21 @@ void assembleblock(const char * block, int& single_line_for_tracker)
 		realstartpos = (int)target_addr;
 		snespos_valid = true;
 
-		if (is_jsl) {
-			write1(0x22);
-			write3((unsigned int)labelval(label_name, false).pos);
-		} else if (!stricmp(hook_type_str.data(), "jml")) {
-			write1(0x5C);
-			write3((unsigned int)labelval(label_name, false).pos);
-		} else if (!stricmp(hook_type_str.data(), "jsr")) {
-			write1(0x20);
-			write2((unsigned int)labelval(label_name, false).pos & 0xFFFF);
-		} else if (!stricmp(hook_type_str.data(), "jmp")) {
-			write1(0x4C);
-			write2((unsigned int)labelval(label_name, false).pos & 0xFFFF);
+		{
+			ScopedWriteKind code_scope(true);
+			if (is_jsl) {
+				write1(0x22);
+				write3((unsigned int)labelval(label_name, false).pos);
+			} else if (!stricmp(hook_type_str.data(), "jml")) {
+				write1(0x5C);
+				write3((unsigned int)labelval(label_name, false).pos);
+			} else if (!stricmp(hook_type_str.data(), "jsr")) {
+				write1(0x20);
+				write2((unsigned int)labelval(label_name, false).pos & 0xFFFF);
+			} else if (!stricmp(hook_type_str.data(), "jmp")) {
+				write1(0x4C);
+				write2((unsigned int)labelval(label_name, false).pos & 0xFFFF);
+			}
 		}
 
 		pop_pc();
@@ -2046,7 +2066,14 @@ void assembleblock(const char * block, int& single_line_for_tracker)
 			freespaceuse += (thisfs.write_rats ? 8 : 0) + thisfs.len;
 
 			// add a mapping for the start of the rats tag
-			if (thisfs.write_rats) add_addr_to_line(snespos-8);
+			if (thisfs.write_rats) {
+				add_addr_to_line(snespos-8);
+				int rats_snes = (snespos - 8) & 0xFFFFFF;
+				int rats_pc = snestopc(rats_snes);
+				if (rats_pc >= 0) {
+					record_rom_span(rats_pc, rats_snes, 8, false);
+				}
+			}
 		}
 		if (snespos < 0 && mapper == sa1rom) asar_throw_error(pass, error_type_fatal, error_id_no_freespace_in_mapped_banks, dec(thisfs.len).data());
 		if (snespos < 0) asar_throw_error(pass, error_type_fatal, error_id_no_freespace, dec(thisfs.len).data());

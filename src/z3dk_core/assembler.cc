@@ -253,6 +253,17 @@ AssembleResult Assembler::Assemble(const AssembleOptions& options) const {
     if (!result.wla_symbols.empty()) {
       ParseWlaSourceMap(result.wla_symbols, &result.source_map);
     }
+    int span_count = 0;
+    const z3dk_rom_span* spans = z3dk_getromspans(&span_count);
+    result.source_map.spans.reserve(static_cast<size_t>(std::max(0, span_count)));
+    for (int i = 0; i < span_count; ++i) {
+      RomSpan span;
+      span.pc_offset = spans[i].pcoffset;
+      span.snes_offset = static_cast<uint32_t>(spans[i].snesoffset);
+      span.num_bytes = spans[i].numbytes;
+      span.kind = spans[i].kind == z3dk_span_code ? SpanKind::kCode : SpanKind::kData;
+      result.source_map.spans.push_back(span);
+    }
     if (options.capture_nocash_symbols) {
       result.nocash_symbols = CopySymbolsFile("nocash");
     }

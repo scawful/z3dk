@@ -691,6 +691,82 @@ std::string SourceMapToJson(const SourceMap& map) {
   }
   out << "]";
 
+  auto append_hex6 = [&](uint32_t value) {
+    out << "\"0x" << std::hex << std::uppercase;
+    out.width(6);
+    out.fill('0');
+    out << value;
+    out << std::dec << "\"";
+  };
+
+  out << ",\"spans\":[";
+  first = true;
+  for (const auto& span : map.spans) {
+    if (span.num_bytes <= 0) {
+      continue;
+    }
+    if (!first) {
+      out << ',';
+    }
+    uint32_t start = span.snes_offset;
+    uint32_t end = start + static_cast<uint32_t>(span.num_bytes);
+    out << "{\"start\":";
+    append_hex6(start);
+    out << ",\"end\":";
+    append_hex6(end);
+    out << ",\"pc_start\":";
+    append_hex6(static_cast<uint32_t>(span.pc_offset));
+    out << ",\"size\":" << span.num_bytes
+        << ",\"kind\":\""
+        << (span.kind == SpanKind::kCode ? "code" : "data") << "\"}";
+    first = false;
+  }
+  out << "]";
+
+  out << ",\"code_ranges\":[";
+  first = true;
+  for (const auto& span : map.spans) {
+    if (span.num_bytes <= 0 || span.kind != SpanKind::kCode) {
+      continue;
+    }
+    if (!first) {
+      out << ',';
+    }
+    uint32_t start = span.snes_offset;
+    uint32_t end = start + static_cast<uint32_t>(span.num_bytes);
+    out << "{\"start\":";
+    append_hex6(start);
+    out << ",\"end\":";
+    append_hex6(end);
+    out << ",\"pc_start\":";
+    append_hex6(static_cast<uint32_t>(span.pc_offset));
+    out << ",\"size\":" << span.num_bytes << "}";
+    first = false;
+  }
+  out << "]";
+
+  out << ",\"data_ranges\":[";
+  first = true;
+  for (const auto& span : map.spans) {
+    if (span.num_bytes <= 0 || span.kind != SpanKind::kData) {
+      continue;
+    }
+    if (!first) {
+      out << ',';
+    }
+    uint32_t start = span.snes_offset;
+    uint32_t end = start + static_cast<uint32_t>(span.num_bytes);
+    out << "{\"start\":";
+    append_hex6(start);
+    out << ",\"end\":";
+    append_hex6(end);
+    out << ",\"pc_start\":";
+    append_hex6(static_cast<uint32_t>(span.pc_offset));
+    out << ",\"size\":" << span.num_bytes << "}";
+    first = false;
+  }
+  out << "]";
+
   out << "}";
   return out.str();
 }

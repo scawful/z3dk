@@ -46,6 +46,14 @@ struct z3dk_rom_span {
 	int kind; // 0 = data, 1 = code
 };
 
+struct z3dk_write_region {
+	int pcoffset;
+	int snesoffset;
+	int numbytes;
+	const char * filename;
+	int line;
+};
+
 extern autoarray<writtenblockdata> writtenblocks;
 extern std::vector<writtenblockdata> found_rats_tags;
 extern bool found_rats_tags_initialized;
@@ -53,6 +61,11 @@ extern bool found_rats_tags_initialized;
 void reset_rom_spans();
 void record_rom_span(int pcoffset, int snesoffset, int numbytes, bool is_code);
 const autoarray<z3dk_rom_span>& get_rom_spans();
+void reset_write_regions();
+void break_write_region();
+void record_write_region(int pcoffset, int snesoffset, int numbytes, const char * filename, int line);
+void rewind_write_region(int numbytes);
+const autoarray<z3dk_write_region>& get_write_regions();
 
 inline int snestopc(int addr)
 {

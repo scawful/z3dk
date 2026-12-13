@@ -39,6 +39,14 @@ struct WrittenBlock {
   int num_bytes = 0;
 };
 
+struct WriteRegion {
+  int pc_offset = 0;
+  uint32_t snes_offset = 0;
+  int num_bytes = 0;
+  std::string filename;
+  int line = 0;
+};
+
 struct SourceFile {
   int id = 0;
   uint32_t crc = 0;
@@ -96,6 +104,7 @@ struct AssembleResult {
   std::vector<Label> labels;
   std::vector<Define> defines;
   std::vector<WrittenBlock> written_blocks;
+  std::vector<WriteRegion> write_regions;
   std::vector<uint8_t> rom_data;
   int rom_size = 0;
   int mapper = 0;

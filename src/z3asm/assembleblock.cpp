@@ -91,6 +91,7 @@ inline void verifysnespos()
 		startpos=0x008000;
 		realstartpos=0x008000;
 		snespos_valid = true;
+		if (pass == 2) break_write_region();
 	}
 }
 
@@ -193,6 +194,7 @@ inline void write1_65816(unsigned int num)
 		}
 		writeromdata_byte(pcpos, (unsigned char)num, freespaceid != 0);
 		record_rom_span(pcpos, realsnespos & 0xFFFFFF, 1, current_write_is_code);
+		record_write_region(pcpos, realsnespos & 0xFFFFFF, 1, get_current_file_name(), get_current_line() + 1);
 		if (pcpos>=romlen) {
 			if(pcpos - romlen > 0) writeromdata_bytes(romlen, freespacebyte, pcpos - romlen, false);
 			romlen=pcpos+1;
@@ -721,6 +723,7 @@ void initstuff()
 	extern AddressToLineMapping addressToLineMapping;
 	addressToLineMapping.reset();
 	reset_rom_spans();
+	reset_write_regions();
 	current_write_is_code = false;
 
 	push_warnings(false);
@@ -960,6 +963,7 @@ static void pop_pc()
 	realstartpos=pushpc[pushpcnum].snesstartreal;
 	freespaceid=pushpc[pushpcnum].freeid;
 	freespacestart=pushpc[pushpcnum].freest;
+	if (pass == 2) break_write_region();
 }
 
 
@@ -1632,6 +1636,7 @@ void assembleblock(const char * block, int& single_line_for_tracker)
 		startpos=(int)num;
 		realstartpos=(int)num;
 		snespos_valid = true;
+		if (pass == 2) break_write_region();
 	}
 #define ret_error(errid) { asar_throw_error(0, error_type_block, errid); return; }
 #define ret_error_params(errid, ...) { asar_throw_error(0, error_type_block, errid, __VA_ARGS__); return; }
@@ -1912,6 +1917,7 @@ void assembleblock(const char * block, int& single_line_for_tracker)
 		startpos = (int)target_addr;
 		realstartpos = (int)target_addr;
 		snespos_valid = true;
+		if (pass == 2) break_write_region();
 
 		{
 			ScopedWriteKind code_scope(true);
@@ -2068,6 +2074,7 @@ void assembleblock(const char * block, int& single_line_for_tracker)
 			if (thisfs.leaked && !thisfs.flag_cleaned) asar_throw_warning(2, warning_id_freespace_leaked);
 			freespaceuse += (thisfs.write_rats ? 8 : 0) + thisfs.len;
 
+			break_write_region();
 			// add a mapping for the start of the rats tag
 			if (thisfs.write_rats) {
 				add_addr_to_line(snespos-8);
@@ -2075,6 +2082,7 @@ void assembleblock(const char * block, int& single_line_for_tracker)
 				int rats_pc = snestopc(rats_snes);
 				if (rats_pc >= 0) {
 					record_rom_span(rats_pc, rats_snes, 8, false);
+					record_write_region(rats_pc, rats_snes, 8, get_current_file_name(), get_current_line() + 1);
 				}
 			}
 		}
@@ -2105,7 +2113,10 @@ void assembleblock(const char * block, int& single_line_for_tracker)
 	{
 		if(in_spcblock) asar_throw_error(0, error_type_block, error_id_feature_unavaliable_in_spcblock);
 		if (!ratsmetastate) asar_throw_error(2, error_type_block, error_id_prot_not_at_freespace_start);
-		if (ratsmetastate==ratsmeta_used) step(-5);
+		if (ratsmetastate==ratsmeta_used) {
+			step(-5);
+			if (pass == 2) rewind_write_region(5);
+		}
 		int num;
 		autoptr<char**> pars=qpsplit(par, ',', &num);
 		verify_paren(pars);
@@ -2173,6 +2184,7 @@ void assembleblock(const char * block, int& single_line_for_tracker)
 		realsnespos= (int)0xFFFFFFFF;
 		realstartpos= (int)0xFFFFFFFF;
 		snespos_valid = false;
+		if (pass == 2) break_write_region();
 	}
 	else if (is0("pullpc"))
 	{
@@ -2187,6 +2199,7 @@ void assembleblock(const char * block, int& single_line_for_tracker)
 		freespaceid=pushpc[pushpcnum].freeid;
 		freespacestart=pushpc[pushpcnum].freest;
 		snespos_valid = pushpc[pushpcnum].snespos_valid;
+		if (pass == 2) break_write_region();
 	}
 	else if (is0("pushbase"))
 	{

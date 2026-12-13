@@ -332,3 +332,105 @@ def test_hook_expected_exit_m_and_x_contracts(z3asm_path: pathlib.Path) -> None:
         "BranchHook" in e["message"] and "M=16-bit" in e["message"]
         for e in lint_branch_fail["errors"]
     ), lint_branch_fail
+
+
+def test_unannotated_entry_immediates_suppress_false_positives_with_controls(
+    z3asm_path: pathlib.Path,
+) -> None:
+    # Pattern 1 (false-positive fix): unannotated helper/vanilla entries and
+    # PHP/PLP restoring an unexplicit entry width must not trigger spurious
+    # immediate-width-mismatch errors on 16-bit immediates.
+    lint_unannotated = _lint(
+        z3asm_path,
+        "lorom\n"
+        "org $008000\n"
+        "Caller:\n"
+        "  REP #$30\n"
+        "  JSR Helper16\n"
+        "  SEP #$30\n"
+        "  RTL\n"
+        "Helper16:\n"
+        "  LDA.w #$00FF\n"
+        "  CMP.w #$0065\n"
+        "  LDX.w #$42A0\n"
+        "  RTS\n"
+        "org $009000\n"
+        "UnannotatedVanillaPatch:\n"
+        "  PHP\n"
+        "  REP #$20\n"
+        "  LDA.w #$1234\n"
+        "  PLP\n"
+        "  LDA.w #$5678\n"
+        "  RTL\n",
+    )
+    assert lint_unannotated["success"] is True, lint_unannotated
+    assert lint_unannotated["errors"] == [], lint_unannotated
+
+    # Control 1 (real bug shape from Oracle Menu/menu_hud_cache.asm:293-300):
+    # CFG join reached with M=8 on one edge and explicit REP #$20 (M=16) on the
+    # fallthrough edge must still flag an 8-bit immediate mismatch.
+    lint_join_bug = _lint(
+        z3asm_path,
+        "lorom\n"
+        "org $008000\n"
+        "HudRupeeJoinBug:\n"
+        "  SEP #$20\n"
+        "  LDA.l $7EC9D0\n"
+        "  CMP.b #$5A\n"
+        "  BNE .draw\n"
+        "  REP #$20\n"
+        "  LDA.l $7EF362\n"
+        "  CMP.l $7EC9D2\n"
+        "  BEQ .done\n"
+        ".draw\n"
+        "  LDA.b #$01\n"
+        "  STA.l $7EC9D7\n"
+        "  REP #$30\n"
+        ".done\n"
+        "  SEP #$30\n"
+        "  RTL\n",
+    )
+    assert lint_join_bug["success"] is False, lint_join_bug
+    assert any(
+        "Immediate width mismatch" in e["message"]
+        and "8-bit while M is 16-bit" in e["message"]
+        for e in lint_join_bug["errors"]
+    ), lint_join_bug
+
+    # Control 2: explicit @hook expected_m=8 still flags a 16-bit immediate.
+    lint_hook_mismatch = _lint(
+        z3asm_path,
+        "lorom\n"
+        "org $008000 : JSL BadHook ; @hook name=BadHook expected_m=8\n"
+        "org $009000\n"
+        "BadHook:\n"
+        "  LDA.w #$1234\n"
+        "  RTL\n",
+    )
+    assert lint_hook_mismatch["success"] is False, lint_hook_mismatch
+    assert any(
+        "Immediate width mismatch" in e["message"]
+        and "16-bit while M is 8-bit" in e["message"]
+        for e in lint_hook_mismatch["errors"]
+    ), lint_hook_mismatch
+
+    # Control 3: explicit SEP #$20 restored across PHP/REP/PLP still flags.
+    lint_plp_mismatch = _lint(
+        z3asm_path,
+        "lorom\n"
+        "org $008000\n"
+        "ExplicitPlpMismatch:\n"
+        "  SEP #$20\n"
+        "  PHP\n"
+        "  REP #$20\n"
+        "  LDA.w #$1234\n"
+        "  PLP\n"
+        "  LDA.w #$5678\n"
+        "  RTL\n",
+    )
+    assert lint_plp_mismatch["success"] is False, lint_plp_mismatch
+    assert any(
+        "Immediate width mismatch" in e["message"]
+        and "16-bit while M is 8-bit" in e["message"]
+        for e in lint_plp_mismatch["errors"]
+    ), lint_plp_mismatch

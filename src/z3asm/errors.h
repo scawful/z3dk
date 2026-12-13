@@ -192,6 +192,9 @@
 	ERR(hook_invalid_type, "Invalid hook type. Expected JSL or JML.") \
 	ERR(hook_too_many_args, "Too many args passed to hook.") \
 	ERR(hook_too_few_args, "Too few args passed to hook.") \
+	ERR(warnpc_in_freespace, "warnpc used in freespace.") \
+	ERR(warnpc_broken_param, "Broken warnpc parameter.") \
+	ERR(warnpc_failed, "warnpc failed: Current position (%s) is after end position (%s).") \
 // this line intentionally left blank
 
 enum asar_error_id : int {

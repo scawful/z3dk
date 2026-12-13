@@ -1080,6 +1080,100 @@ void handle_autoclean(string& arg, int checkbyte, int write_pos)
 	}
 }
 
+static bool skip_legacy_incbin_bound(const char*& p)
+{
+	while (is_space((unsigned char)*p)) p++;
+	if (*p == '(')
+	{
+		int depth = 0;
+		while (*p)
+		{
+			if (*p == '(') depth++;
+			else if (*p == ')')
+			{
+				depth--;
+				if (depth == 0)
+				{
+					p++;
+					return true;
+				}
+			}
+			p++;
+		}
+		return false;
+	}
+	if (!is_xdigit((unsigned char)*p)) return false;
+	while (is_xdigit((unsigned char)*p)) p++;
+	return true;
+}
+
+static bool parse_legacy_incbin_bound(const char*& p, int& out)
+{
+	while (is_space((unsigned char)*p)) p++;
+	if (*p == '(')
+	{
+		const char* expr_start = p;
+		int depth = 0;
+		while (*p)
+		{
+			if (*p == '(') depth++;
+			else if (*p == ')')
+			{
+				depth--;
+				if (depth == 0)
+				{
+					p++;
+					string expr(expr_start, (int)(p - expr_start));
+					out = (int)getnum(expr.data());
+					if (foundlabel && !foundlabel_static)
+					{
+						asar_throw_error(0, error_type_block, error_id_no_labels_here);
+					}
+					return true;
+				}
+			}
+			p++;
+		}
+		return false;
+	}
+	if (!is_xdigit((unsigned char)*p)) return false;
+	const char* hex_start = p;
+	while (is_xdigit((unsigned char)*p)) p++;
+	string hex_token(hex_start, (int)(p - hex_start));
+	char* parse_end = nullptr;
+	unsigned long val = strtoul(hex_token.data(), &parse_end, 16);
+	if (!parse_end || *parse_end != '\0' || val > 0x7FFFFFFFUL)
+	{
+		asar_throw_error(0, error_type_block, error_id_broken_incbin);
+	}
+	out = (int)val;
+	return true;
+}
+
+static bool try_parse_legacy_incbin_range(const char* range_raw, int len, int& start, int& end)
+{
+	const char* p = range_raw;
+	if (!skip_legacy_incbin_bound(p)) return false;
+	while (is_space((unsigned char)*p)) p++;
+	if (*p != '-') return false;
+	p++;
+	if (!skip_legacy_incbin_bound(p)) return false;
+	while (is_space((unsigned char)*p)) p++;
+	if (*p != '\0') return false;
+
+	const char* eval_p = range_raw;
+	int parsed_start = 0;
+	int parsed_end = 0;
+	if (!parse_legacy_incbin_bound(eval_p, parsed_start)) return false;
+	while (is_space((unsigned char)*eval_p)) eval_p++;
+	if (*eval_p != '-') return false;
+	eval_p++;
+	if (!parse_legacy_incbin_bound(eval_p, parsed_end)) return false;
+	start = parsed_start;
+	end = (parsed_end == 0) ? len : parsed_end;
+	return true;
+}
+
 // single_line_for_tracker is:
 // 0 if not in first block of line, not in (single-line) for loop
 // 1 if first block of line
@@ -2366,7 +2460,7 @@ void assembleblock(const char * block, int& single_line_for_tracker)
 					if (foundlabel && !foundlabel_static) asar_throw_error(0, error_type_block, error_id_no_labels_here);
 				}
 			}
-			else
+			else if (!try_parse_legacy_incbin_range(range_raw, len, start, end))
 			{
 				start = (int)getnum(range_raw);
 				if (foundlabel && !foundlabel_static) asar_throw_error(0, error_type_block, error_id_no_labels_here);
@@ -2494,6 +2588,36 @@ void assembleblock(const char * block, int& single_line_for_tracker)
 			int len=end-start;
 			for (int i=0;i<len;i++) write1(padbyte[i%12]);
 			add_addr_to_line(addrToLinePos);
+		}
+	}
+	else if (is("warnpc"))
+	{
+		if (freespaceid > 0) asar_throw_error(0, error_type_block, error_id_warnpc_in_freespace);
+		if (numwords < 2) asar_throw_error(0, error_type_block, error_id_warnpc_broken_param);
+		string expr;
+		for (int i = 1; i < numwords; i++)
+		{
+			if (i > 1) expr += " ";
+			expr += word[i];
+		}
+		strip_whitespace(expr);
+		if (!expr) asar_throw_error(0, error_type_block, error_id_warnpc_broken_param);
+		verifysnespos();
+		int64_t endpos = getnum(expr.data());
+		if (pass == 2)
+		{
+			if (endpos < 0 || endpos > 0xFFFFFF)
+			{
+				asar_throw_error(2, error_type_block, error_id_snes_address_out_of_bounds, hex((unsigned int)endpos, 6).data());
+			}
+			if ((int64_t)snespos > endpos)
+			{
+				string cur_str = "$";
+				cur_str += hex((unsigned int)snespos, 6);
+				string end_str = "$";
+				end_str += hex((unsigned int)endpos, 6);
+				asar_throw_error(2, error_type_block, error_id_warnpc_failed, cur_str.data(), end_str.data());
+			}
 		}
 	}
 	else if (is1("fillbyte") || is1("fillword") || is1("filllong") || is1("filldword"))

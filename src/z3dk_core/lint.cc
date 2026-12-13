@@ -579,6 +579,9 @@ LintResult RunLint(const AssembleResult& result, const LintOptions& options) {
       size_t order = 0;
       std::string filename;
       int line = 0;
+      std::string macro_body_filename;
+      int macro_body_line = 0;
+      bool allow_override = false;
     };
     std::vector<OrgRange> org_ranges;
     if (!result.write_regions.empty()) {
@@ -596,6 +599,9 @@ LintResult RunLint(const AssembleResult& result, const LintOptions& options) {
         r.order = idx;
         r.filename = region.filename;
         r.line = region.line;
+        r.macro_body_filename = region.macro_body_filename;
+        r.macro_body_line = region.macro_body_line;
+        r.allow_override = region.allow_override;
         org_ranges.push_back(std::move(r));
       }
     } else {
@@ -629,43 +635,86 @@ LintResult RunLint(const AssembleResult& result, const LintOptions& options) {
               });
 
     if (org_ranges.size() >= 2) {
-      size_t active_idx = 0;
-      for (size_t i = 1; i < org_ranges.size(); ++i) {
-        const auto& active = org_ranges[active_idx];
+      const size_t kNone = org_ranges.size();
+      std::vector<size_t> first_earlier_for_later(org_ranges.size(), kNone);
+      std::vector<size_t> active;
+      active.reserve(8);
+      for (size_t i = 0; i < org_ranges.size(); ++i) {
         const auto& curr = org_ranges[i];
-        if (curr.cmp_start < active.cmp_end) {
-          const OrgRange& earlier = (active.order <= curr.order) ? active : curr;
-          const OrgRange& later = (active.order <= curr.order) ? curr : active;
-
-          char buffer[96];
-          std::snprintf(buffer, sizeof(buffer),
-                        "ORG collision: overlap between $%06X-$%06X and $%06X-$%06X",
-                        earlier.snes_start, earlier.snes_end - 1,
-                        later.snes_start, later.snes_end - 1);
-          std::string message(buffer);
-          if (!earlier.filename.empty()) {
-            message += " (first written at " + earlier.filename;
-            if (earlier.line > 0) {
-              message += ":" + std::to_string(earlier.line);
-            }
-            message += ")";
+        size_t write_pos = 0;
+        for (size_t j = 0; j < active.size(); ++j) {
+          size_t idx = active[j];
+          if (org_ranges[idx].cmp_end <= curr.cmp_start) {
+            continue;
           }
-
-          if (!later.filename.empty()) {
-            Diagnostic diag;
-            diag.severity = DiagnosticSeverity::kError;
-            diag.message = std::move(message);
-            diag.filename = later.filename;
-            diag.line = later.line;
-            diag.column = 1;
-            out.diagnostics.push_back(std::move(diag));
-          } else {
-            AddDiagnostic(&out, DiagnosticSeverity::kError, message,
-                          later.snes_start, sources);
+          active[write_pos++] = idx;
+          size_t earlier_idx = (org_ranges[idx].order <= curr.order) ? idx : i;
+          size_t later_idx = (org_ranges[idx].order <= curr.order) ? i : idx;
+          if (org_ranges[later_idx].allow_override) {
+            continue;
+          }
+          size_t& best = first_earlier_for_later[later_idx];
+          if (best == kNone ||
+              org_ranges[earlier_idx].order < org_ranges[best].order) {
+            best = earlier_idx;
           }
         }
-        if (curr.cmp_end > active.cmp_end) {
-          active_idx = i;
+        active.resize(write_pos);
+        active.push_back(i);
+      }
+
+      auto format_loc = [](const std::string& file, int line) -> std::string {
+        std::string loc = file;
+        if (line > 0) {
+          loc += ":" + std::to_string(line);
+        }
+        return loc;
+      };
+
+      for (size_t later_idx = 0; later_idx < org_ranges.size(); ++later_idx) {
+        size_t earlier_idx = first_earlier_for_later[later_idx];
+        if (earlier_idx == kNone) {
+          continue;
+        }
+        const OrgRange& earlier = org_ranges[earlier_idx];
+        const OrgRange& later = org_ranges[later_idx];
+
+        char buffer[96];
+        std::snprintf(buffer, sizeof(buffer),
+                      "ORG collision: overlap between $%06X-$%06X and $%06X-$%06X",
+                      earlier.snes_start, earlier.snes_end - 1,
+                      later.snes_start, later.snes_end - 1);
+        std::string message(buffer);
+        std::string notes;
+        if (!earlier.filename.empty()) {
+          notes += "first written at " + format_loc(earlier.filename, earlier.line);
+          if (!earlier.macro_body_filename.empty()) {
+            notes += ", macro body " +
+                     format_loc(earlier.macro_body_filename, earlier.macro_body_line);
+          }
+        }
+        if (!later.macro_body_filename.empty()) {
+          if (!notes.empty()) {
+            notes += "; ";
+          }
+          notes += "expanded from macro body " +
+                   format_loc(later.macro_body_filename, later.macro_body_line);
+        }
+        if (!notes.empty()) {
+          message += " (" + notes + ")";
+        }
+
+        if (!later.filename.empty()) {
+          Diagnostic diag;
+          diag.severity = DiagnosticSeverity::kError;
+          diag.message = std::move(message);
+          diag.filename = later.filename;
+          diag.line = later.line;
+          diag.column = 1;
+          out.diagnostics.push_back(std::move(diag));
+        } else {
+          AddDiagnostic(&out, DiagnosticSeverity::kError, message,
+                        later.snes_start, sources);
         }
       }
     }

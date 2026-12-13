@@ -190,15 +190,20 @@ void break_write_region()
 	write_region_can_extend = false;
 }
 
-void record_write_region(int pcoffset, int snesoffset, int numbytes, const char * filename, int line)
+void record_write_region(int pcoffset, int snesoffset, int numbytes,
+	const char * filename, int line,
+	const char * macro_body_filename, int macro_body_line,
+	bool allow_override)
 {
 	if (pcoffset < 0 || numbytes <= 0) return;
 	const int snes_start = snesoffset & 0xFFFFFF;
+	const int allow_override_flag = allow_override ? 1 : 0;
 	if (write_region_can_extend && write_regions_log.count > 0) {
 		z3dk_write_region& last = write_regions_log[write_regions_log.count - 1];
 		if (last.pcoffset + last.numbytes == pcoffset &&
 			(last.snesoffset & 0xFF0000) == (snes_start & 0xFF0000) &&
-			last.snesoffset + last.numbytes == snes_start) {
+			last.snesoffset + last.numbytes == snes_start &&
+			last.allow_override == allow_override_flag) {
 			last.numbytes += numbytes;
 			return;
 		}
@@ -209,6 +214,9 @@ void record_write_region(int pcoffset, int snesoffset, int numbytes, const char 
 	region.numbytes = numbytes;
 	region.filename = intern_write_region_filename(filename);
 	region.line = line > 0 ? line : 0;
+	region.macro_body_filename = intern_write_region_filename(macro_body_filename);
+	region.macro_body_line = (macro_body_filename && macro_body_filename[0] && macro_body_line > 0) ? macro_body_line : 0;
+	region.allow_override = allow_override_flag;
 	write_regions_log.append(region);
 	write_region_can_extend = true;
 }

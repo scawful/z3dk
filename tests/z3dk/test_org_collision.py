@@ -312,3 +312,307 @@ def test_chained_prot_no_false_org_collision(z3asm_path: pathlib.Path) -> None:
     )
     assert lint["success"] is True, lint
     assert _org_collisions(lint) == [], lint
+
+
+def test_org_override_inline_and_preceding_comment(z3asm_path: pathlib.Path) -> None:
+    marked = _run_lint_files(
+        z3asm_path,
+        {
+            "main.asm": (
+                "lorom\n"
+                'incsrc "a.asm"\n'
+                'incsrc "b.asm"\n'
+            ),
+            "a.asm": (
+                "org $008000\n"
+                "  db $01, $02, $03, $04, $05, $06, $07, $08\n"
+            ),
+            "b.asm": (
+                "org $008000 ; @org-override\n"
+                "  db $AA, $BB\n"
+                "; @ORG-OVERRIDE\n"
+                "; Intentional layered table override\n"
+                "org $008004\n"
+                "  db $CC, $DD\n"
+            ),
+        },
+    )
+    assert marked["success"] is True, marked
+    assert _org_collisions(marked) == [], marked
+
+    unmarked = _run_lint_files(
+        z3asm_path,
+        {
+            "main.asm": (
+                "lorom\n"
+                'incsrc "a.asm"\n'
+                'incsrc "b.asm"\n'
+            ),
+            "a.asm": (
+                "org $008000\n"
+                "  db $01, $02, $03, $04\n"
+            ),
+            "b.asm": (
+                "org $008000 ; @org-override-nope\n"
+                "  db $AA, $BB\n"
+            ),
+        },
+    )
+    assert unmarked["success"] is False, unmarked
+    collisions = _org_collisions(unmarked)
+    assert len(collisions) == 1, unmarked
+    assert pathlib.Path(collisions[0]["file"]).name == "b.asm", collisions
+    assert collisions[0]["line"] == 2, collisions
+    assert "a.asm:2" in collisions[0]["message"], collisions
+
+
+def test_org_override_colon_separated_and_scope_reset(
+    z3asm_path: pathlib.Path,
+) -> None:
+    lint = _run_lint_files(
+        z3asm_path,
+        {
+            "main.asm": (
+                "lorom\n"
+                'incsrc "a.asm"\n'
+                'incsrc "b.asm"\n'
+            ),
+            "a.asm": (
+                "org $008000\n"
+                "  db $01, $02, $03, $04\n"
+            ),
+            "b.asm": (
+                "assert read1($008000) == $00 : org $008000 : db $AA ; @org-override\n"
+                "org $008001 : db $BB\n"
+                "; @org-override\n"
+                "\n"
+                "org $008002 : db $CC\n"
+                "if 0\n"
+                "  ; @org-override\n"
+                "endif\n"
+                "org $008003 : db $DD\n"
+            ),
+        },
+    )
+    assert lint["success"] is False, lint
+    collisions = _org_collisions(lint)
+    assert len(collisions) == 3, lint
+    lines = [c["line"] for c in collisions]
+    assert lines == [2, 5, 9], collisions
+
+
+def test_org_override_pushpc_scope(z3asm_path: pathlib.Path) -> None:
+    lint = _run_lint_files(
+        z3asm_path,
+        {
+            "main.asm": (
+                "lorom\n"
+                "org $008000\n"
+                "  db $01, $02, $03, $04, $05, $06, $07, $08\n"
+                "org $008010\n"
+                "  db $10, $11\n"
+                "pushpc ; @org-override\n"
+                "  org $008000\n"
+                "    db $AA, $BB\n"
+                "  org $008004\n"
+                "    db $CC, $DD\n"
+                "pullpc\n"
+                "org $008002\n"
+                "  db $EE\n"
+                "org $008006 ; @org-override\n"
+                "  db $FF\n"
+                "  pushpc\n"
+                "    org $008010\n"
+                "      db $99\n"
+                "  pullpc\n"
+            ),
+        },
+    )
+    assert lint["success"] is False, lint
+    collisions = _org_collisions(lint)
+    assert len(collisions) == 2, lint
+    lines = sorted(c["line"] for c in collisions)
+    assert lines == [13, 18], collisions
+
+
+def test_org_override_asymmetry_earlier_marked_later_unmarked(
+    z3asm_path: pathlib.Path,
+) -> None:
+    lint = _run_lint_files(
+        z3asm_path,
+        {
+            "main.asm": (
+                "lorom\n"
+                'incsrc "a.asm"\n'
+                'incsrc "b.asm"\n'
+            ),
+            "a.asm": (
+                "org $008000 ; @org-override\n"
+                "  db $01, $02, $03, $04\n"
+            ),
+            "b.asm": (
+                "org $008000\n"
+                "  db $AA, $BB\n"
+            ),
+        },
+    )
+    assert lint["success"] is False, lint
+    collisions = _org_collisions(lint)
+    assert len(collisions) == 1, lint
+    assert pathlib.Path(collisions[0]["file"]).name == "b.asm", collisions
+    assert collisions[0]["line"] == 2, collisions
+    assert "a.asm:2" in collisions[0]["message"], collisions
+
+
+def test_org_override_wide_marked_does_not_mask_unmarked_collision(
+    z3asm_path: pathlib.Path,
+) -> None:
+    lint = _run_lint_files(
+        z3asm_path,
+        {
+            "main.asm": (
+                "lorom\n"
+                'incsrc "a.asm"\n'
+                'incsrc "b.asm"\n'
+                'incsrc "c.asm"\n'
+            ),
+            "a.asm": (
+                "org $008000\n"
+                "  fillbyte $11 : fill 8\n"
+            ),
+            "b.asm": (
+                "org $008002\n"
+                "  db $22, $23, $24, $25\n"
+            ),
+            "c.asm": (
+                "org $008000 ; @org-override\n"
+                "  fillbyte $33 : fill 16\n"
+            ),
+        },
+    )
+    assert lint["success"] is False, lint
+    collisions = _org_collisions(lint)
+    assert len(collisions) == 1, lint
+    assert pathlib.Path(collisions[0]["file"]).name == "b.asm", collisions
+    assert collisions[0]["line"] == 2, collisions
+    assert "a.asm:2" in collisions[0]["message"], collisions
+
+
+def test_org_collision_macro_reports_call_site_and_body_note(
+    z3asm_path: pathlib.Path,
+) -> None:
+    lint = _run_lint_files(
+        z3asm_path,
+        {
+            "main.asm": (
+                "lorom\n"
+                'incsrc "macros.asm"\n'
+                'incsrc "base.asm"\n'
+                'incsrc "caller.asm"\n'
+                'incsrc "first.asm"\n'
+                'incsrc "second.asm"\n'
+            ),
+            "macros.asm": (
+                "macro PatchByte(addr, val)\n"
+                "  org <addr>\n"
+                "  db <val>\n"
+                "endmacro\n"
+                "macro OuterSlot(addr, val)\n"
+                "  %PatchByte(<addr>, <val>)\n"
+                "endmacro\n"
+            ),
+            "base.asm": (
+                "org $008000\n"
+                "  db $01, $02, $03, $04\n"
+            ),
+            "caller.asm": (
+                "; line 1\n"
+                "; line 2\n"
+                "; line 3\n"
+                "; line 4\n"
+                "%PatchByte($008002, $AA)\n"
+            ),
+            "first.asm": (
+                "; line 1\n"
+                "; line 2\n"
+                "; line 3\n"
+                "%OuterSlot($008010, $11)\n"
+            ),
+            "second.asm": (
+                "; line 1\n"
+                "; line 2\n"
+                "; line 3\n"
+                "; line 4\n"
+                "; line 5\n"
+                "; line 6\n"
+                "%OuterSlot($008010, $22)\n"
+            ),
+        },
+    )
+    assert lint["success"] is False, lint
+    collisions = _org_collisions(lint)
+    assert len(collisions) == 2, lint
+    by_file = {pathlib.Path(c["file"]).name: c for c in collisions}
+    assert set(by_file) == {"caller.asm", "second.asm"}, collisions
+
+    c_single = by_file["caller.asm"]
+    assert c_single["line"] == 5, c_single
+    assert "base.asm:2" in c_single["message"], c_single
+    assert "macros.asm:3" in c_single["message"], c_single
+
+    c_nested = by_file["second.asm"]
+    assert c_nested["line"] == 7, c_nested
+    assert "first.asm:4" in c_nested["message"], c_nested
+    assert "macros.asm:3" in c_nested["message"], c_nested
+
+
+def test_org_override_macro_body_def_and_call_site(
+    z3asm_path: pathlib.Path,
+) -> None:
+    lint = _run_lint_files(
+        z3asm_path,
+        {
+            "main.asm": (
+                "lorom\n"
+                'incsrc "macros.asm"\n'
+                'incsrc "base.asm"\n'
+                'incsrc "calls.asm"\n'
+            ),
+            "macros.asm": (
+                "macro SetTwoTables(slot, a, b)\n"
+                "  org $008000+<slot> ; @org-override\n"
+                "  db <a>\n"
+                "  org $008100+<slot>\n"
+                "  db <b>\n"
+                "endmacro\n"
+                "macro WriteOne(addr, val)\n"
+                "  org <addr>\n"
+                "  db <val>\n"
+                "endmacro\n"
+                "macro OverrideOne(addr, val) ; @org-override\n"
+                "  org <addr>\n"
+                "  db <val>\n"
+                "endmacro\n"
+            ),
+            "base.asm": (
+                "org $008000\n"
+                "  db $01, $02\n"
+                "org $008100\n"
+                "  db $03, $04\n"
+            ),
+            "calls.asm": (
+                "%SetTwoTables(0, $AA, $BB)\n"
+                "%WriteOne($008001, $CC) ; @org-override\n"
+                "%WriteOne($008101, $DD)\n"
+                "%OverrideOne($008101, $EE)\n"
+            ),
+        },
+    )
+    assert lint["success"] is False, lint
+    collisions = _org_collisions(lint)
+    assert len(collisions) == 2, lint
+    lines = sorted(c["line"] for c in collisions)
+    assert lines == [1, 3], collisions
+    assert all(pathlib.Path(c["file"]).name == "calls.asm" for c in collisions), collisions
+    assert "macros.asm:5" in [c for c in collisions if c["line"] == 1][0]["message"], collisions
+    assert "macros.asm:9" in [c for c in collisions if c["line"] == 3][0]["message"], collisions

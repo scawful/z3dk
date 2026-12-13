@@ -52,6 +52,9 @@ struct z3dk_write_region {
 	int numbytes;
 	const char * filename;
 	int line;
+	const char * macro_body_filename;
+	int macro_body_line;
+	int allow_override;
 };
 
 extern autoarray<writtenblockdata> writtenblocks;
@@ -63,7 +66,10 @@ void record_rom_span(int pcoffset, int snesoffset, int numbytes, bool is_code);
 const autoarray<z3dk_rom_span>& get_rom_spans();
 void reset_write_regions();
 void break_write_region();
-void record_write_region(int pcoffset, int snesoffset, int numbytes, const char * filename, int line);
+void record_write_region(int pcoffset, int snesoffset, int numbytes,
+	const char * filename, int line,
+	const char * macro_body_filename = nullptr, int macro_body_line = 0,
+	bool allow_override = false);
 void rewind_write_region(int numbytes);
 const autoarray<z3dk_write_region>& get_write_regions();
 

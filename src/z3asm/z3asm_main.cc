@@ -715,6 +715,10 @@ void RelativizeSourcePaths(z3dk::AssembleResult* result) {
     if (!region.filename.empty() && fs::path(region.filename).is_absolute()) {
       region.filename = RelativeIfInsideCwd(region.filename);
     }
+    if (!region.macro_body_filename.empty() &&
+        fs::path(region.macro_body_filename).is_absolute()) {
+      region.macro_body_filename = RelativeIfInsideCwd(region.macro_body_filename);
+    }
   }
   if (result->wla_symbols.empty()) {
     return;

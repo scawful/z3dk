@@ -10,7 +10,11 @@ int in_macro_def=0;
 autoarray<string> hook_defs;
 int in_hook_def=0;
 
-bool do_line_logic(const char* line, const char* filename, int lineno)
+bool pending_org_override = false;
+bool current_line_org_override = false;
+bool current_macro_override = false;
+
+bool do_line_logic(const char* line, const char* filename, int lineno, unsigned char line_meta)
 {
 	int prevnumif = numif;
 	int single_line_for_tracker = 1;
@@ -46,10 +50,16 @@ bool do_line_logic(const char* line, const char* filename, int lineno)
 			// with at least one test, and it generally leads to more
 			// errors being output after a broken macro declaration.
 			in_macro_def++;
+			bool macro_has_override = false;
+			if (in_macro_def == 1)
+			{
+				macro_has_override = ((line_meta & kLineMetaOrgOverride) != 0) || pending_org_override;
+				pending_org_override = false;
+			}
 			if (!pass)
 			{
-				if (in_macro_def == 1) startmacro(current_line.data()+6);
-				else tomacro(current_line);
+				if (in_macro_def == 1) startmacro(current_line.data()+6, macro_has_override);
+				else tomacro(current_line, line_meta);
 			}
 		}
 		else if (!stricmp(trimmed_line, "endmacro") && numif==numtrue)
@@ -62,7 +72,7 @@ bool do_line_logic(const char* line, const char* filename, int lineno)
 				if (!pass)
 				{
 					if (in_macro_def == 0) endmacro(true);
-					else tomacro(current_line);
+					else tomacro(current_line, line_meta);
 				}
 			}
 		}
@@ -70,6 +80,10 @@ bool do_line_logic(const char* line, const char* filename, int lineno)
 		        {
 		            in_hook_def++;
 		            hook_defs.append(trimmed_line);
+		            if (in_hook_def == 1)
+		            {
+		                pending_org_override = false;
+		            }
 		            if (!pass)
 		            {
 		                if (in_hook_def == 1) 
@@ -84,7 +98,7 @@ bool do_line_logic(const char* line, const char* filename, int lineno)
 		                    sprintf(macro_name, "___z3dk_hook_at_%06X", addr);
 		                    startmacro(string(macro_name) + "()");
 		                }
-		                else tomacro(current_line);
+		                else tomacro(current_line, line_meta);
 		            }
 		        }
 		        else if (!stricmp(trimmed_line, "endhook") && numif==numtrue)
@@ -117,7 +131,7 @@ bool do_line_logic(const char* line, const char* filename, int lineno)
 		                        string final_cmd = string("hook_internal ") + stripped_args.data();
 		                        assembleblock(final_cmd.data(), single_line_for_tracker);
 		                    }
-		                    else tomacro(current_line);
+		                    else tomacro(current_line, line_meta);
 		                }
 		                else
 		                {
@@ -143,15 +157,35 @@ bool do_line_logic(const char* line, const char* filename, int lineno)
 		            }
 		        }		else if (in_macro_def > 0)
 		{
-			if (!pass) tomacro(current_line);
+			if (!pass) tomacro(current_line, line_meta);
 		}
 		else if (in_hook_def > 0)
 		{
-			if (!pass) tomacro(current_line);
+			if (!pass) tomacro(current_line, line_meta);
 		}
 		else
 		{
-			assembleline(filename, lineno, current_line, single_line_for_tracker);
+			if (trimmed_line[0] == '\0')
+			{
+				if ((line_meta & kLineMetaHasComment) != 0)
+				{
+					if (numif == numtrue && (line_meta & kLineMetaOrgOverride) != 0)
+					{
+						pending_org_override = true;
+					}
+				}
+				else
+				{
+					pending_org_override = false;
+				}
+			}
+			else
+			{
+				bool line_has_override = ((line_meta & kLineMetaOrgOverride) != 0) || pending_org_override;
+				pending_org_override = false;
+				ScopedLineOrgOverride line_override_scope(line_has_override);
+				assembleline(filename, lineno, current_line, single_line_for_tracker);
+			}
 		}
 	}
 	catch (errline&) {}

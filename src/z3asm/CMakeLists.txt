@@ -259,6 +259,23 @@ if(ASAR_GEN_EXE)
 		${ASAR_RESOURCE_FILES}
 	)
 
+	if(NOT DEFINED Z3DK_GIT_SHA)
+		find_package(Git QUIET)
+		if(GIT_FOUND)
+			execute_process(
+				COMMAND "${GIT_EXECUTABLE}" rev-parse --short HEAD
+				WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+				OUTPUT_VARIABLE Z3DK_GIT_SHA
+				OUTPUT_STRIP_TRAILING_WHITESPACE
+				ERROR_QUIET
+			)
+		endif()
+		if(NOT Z3DK_GIT_SHA)
+			set(Z3DK_GIT_SHA "unknown")
+		endif()
+	endif()
+	target_compile_definitions(z3asm PRIVATE "Z3DK_GIT_SHA=\"${Z3DK_GIT_SHA}\"")
+
 	set_asar_shared_properties(z3asm "T" TRUE)
 
 	if(ASAR_COVERAGE)

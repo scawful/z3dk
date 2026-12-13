@@ -172,14 +172,12 @@ def test_emit_hooks_records_output_rom_hash(z3asm_path: pathlib.Path) -> None:
         assert meta["sha256"] == hashlib.sha256(data).hexdigest()
         assert meta["size"] == len(data)
 
-        # A failed assembly writes no ROM. It must not emit a hash either:
-        # either no hooks file, or one without rom.sha256.
+        # A failed assembly writes no ROM and must not emit hooks.json at all —
+        # a hooks payload without rom.sha256 can be bound to the wrong ROM.
         _write_file(root / "bad.asm", "lorom\norg $008000\n  JSL UndefinedLabel\n")
         rc = subprocess.call(
             [str(z3asm_path), "bad.asm", "bad.sfc", "--emit=bad_hooks.json"], cwd=root
         )
         assert rc != 0
         assert not (root / "bad.sfc").exists()
-        bad_hooks = root / "bad_hooks.json"
-        if bad_hooks.exists():
-            assert "sha256" not in json.loads(bad_hooks.read_text()).get("rom", {})
+        assert not (root / "bad_hooks.json").exists()

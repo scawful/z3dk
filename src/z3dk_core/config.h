@@ -14,6 +14,16 @@ struct MemoryRange {
   std::string reason;
 };
 
+struct UnknownConfigKey {
+  std::string section;
+  std::string key;
+  int line = 0;
+
+  std::string QualifiedName() const {
+    return section.empty() ? key : (section + "." + key);
+  }
+};
+
 struct Config {
   std::optional<std::string> preset;
   std::vector<std::string> include_paths;
@@ -40,9 +50,16 @@ struct Config {
   std::optional<bool> warn_unindexed_slot_table;
   std::optional<bool> warn_forced_width_truncation;
   std::optional<bool> warn_spawn_unchecked;
+  std::optional<bool> warn_poof_guard_missing;
+  std::optional<bool> warn_cross_file_pushpc;
+  std::optional<int> warn_bank_full_percent;
+  std::optional<bool> lint_strict;
+  std::optional<int> lint_m_width_bytes;
+  std::optional<int> lint_x_width_bytes;
   std::vector<MemoryRange> slot_table_ranges;
   std::vector<MemoryRange> slot_table_exempt;
   std::vector<std::string> spawn_routines;
+  std::vector<UnknownConfigKey> unknown_keys;
 };
 
 Config LoadConfigFile(const std::string& path, std::string* error);

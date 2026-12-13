@@ -367,43 +367,11 @@ z3lsp::DocumentState AnalyzeDocumentFull(const z3lsp::DocumentState& doc,
   
   z3dk::LintOptions lint_options;
   lint_options.warn_bank_full_percent = 95;
-  if (config.warn_unused_symbols.has_value()) {
-    lint_options.warn_unused_symbols = *config.warn_unused_symbols;
-  } else {
-    lint_options.warn_unused_symbols = false;
-  }
-  if (config.warn_branch_outside_bank.has_value()) {
-    lint_options.warn_branch_outside_bank = *config.warn_branch_outside_bank;
-  } else {
-    lint_options.warn_branch_outside_bank = false;
-  }
-  if (config.warn_unknown_width.has_value()) {
-    lint_options.warn_unknown_width = *config.warn_unknown_width;
-  } else {
-    lint_options.warn_unknown_width = false;
-  }
-  if (config.warn_org_collision.has_value()) {
-    lint_options.warn_org_collision = *config.warn_org_collision;
-  }
-  if (config.warn_unauthorized_hook.has_value()) {
-    lint_options.warn_unauthorized_hook = *config.warn_unauthorized_hook;
-  } else {
-    lint_options.warn_unauthorized_hook = false;
-  }
-  if (config.warn_stack_balance.has_value()) {
-    lint_options.warn_stack_balance = *config.warn_stack_balance;
-  }
-  if (config.warn_hook_return.has_value()) {
-    lint_options.warn_hook_return = *config.warn_hook_return;
-  }
-
-  // Memory Protection
-  if (!config.prohibited_memory_ranges.empty()) {
-      lint_options.prohibited_memory_ranges = config.prohibited_memory_ranges;
-  }
-
-  // Peephole rules (slot tables, forced .b width, spawn result checks).
-  z3dk::ApplyPeepholeLintConfig(config, &lint_options);
+  lint_options.warn_unused_symbols = false;
+  lint_options.warn_branch_outside_bank = false;
+  lint_options.warn_unknown_width = false;
+  lint_options.warn_unauthorized_hook = false;
+  z3dk::ApplyLintConfig(config, &lint_options);
   lint_options.source_overrides = options.memory_files;
 
   // Parse Assume Hints

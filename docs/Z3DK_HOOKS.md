@@ -40,7 +40,8 @@ How each entry is built:
   "version": 1,
   "rom": {
     "path": "Roms/oos168x.sfc",
-    "sha1": "optional"
+    "sha256": "optional",
+    "size": 0
   },
   "hooks": [
     {
@@ -60,7 +61,9 @@ How each entry is built:
 
 - `version` (number): Manifest schema version (currently `1`).
 - `rom.path` (string, optional): ROM filename for context.
-- `rom.sha1` (string, optional): ROM hash for verification.
+- `rom.sha256` (string, optional): SHA-256 of the assembled ROM bytes for
+  verification. Omitted when assembly failed or no ROM path was given.
+- `rom.size` (number, optional): Byte length of those ROM bytes.
 - `hooks` (array): List of hook entries.
 
 Hook entry fields:

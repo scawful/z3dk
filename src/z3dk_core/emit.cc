@@ -262,7 +262,9 @@ HookDirective FindHookDirectiveForAddress(const std::vector<std::string>& lines,
 }
 
 void AppendDiagnosticJson(const Diagnostic& diag, std::ostringstream* out) {
-  *out << "{\"message\":\"" << EscapeJson(diag.message) << "\"";
+  const std::string rule_id = DiagnosticRuleId(diag);
+  *out << "{\"rule_id\":\"" << EscapeJson(rule_id) << "\"";
+  *out << ",\"message\":\"" << EscapeJson(diag.message) << "\"";
   if (!diag.filename.empty()) {
     *out << ",\"file\":\"" << EscapeJson(diag.filename) << "\"";
   }
@@ -279,6 +281,104 @@ void AppendDiagnosticJson(const Diagnostic& diag, std::ostringstream* out) {
 }
 
 }  // namespace
+
+std::string DiagnosticRuleId(const Diagnostic& diag) {
+  const std::string& msg = diag.message;
+  // 1. Explicit bracketed rule prefix (e.g. "[unindexed-slot-table] ...").
+  if (msg.size() >= 3 && msg[0] == '[') {
+    size_t close = msg.find(']');
+    if (close != std::string::npos && close > 1) {
+      bool valid = true;
+      std::string id;
+      id.reserve(close - 1);
+      for (size_t i = 1; i < close; ++i) {
+        unsigned char c = static_cast<unsigned char>(msg[i]);
+        if (std::isalnum(c) || c == '-' || c == '_') {
+          id.push_back(c == '_' ? '-'
+                                : static_cast<char>(std::tolower(c)));
+        } else {
+          valid = false;
+          break;
+        }
+      }
+      if (valid && !id.empty()) {
+        return id;
+      }
+    }
+  }
+
+  // 2. Stable IDs for z3dk lint rules emitted without a bracket prefix.
+  if (msg.rfind("Unauthorized hook at ", 0) == 0) {
+    return "unauthorized-hook";
+  }
+  if (msg.rfind("Bank $", 0) == 0 && msg.find(" full (") != std::string::npos) {
+    return "bank-capacity";
+  }
+  if (msg.rfind("ORG collision:", 0) == 0) {
+    return "org-collision";
+  }
+  if (msg.rfind("Write to prohibited memory range", 0) == 0) {
+    return "prohibited-memory-write";
+  }
+  if (msg.find("exceeding protected_size=") != std::string::npos) {
+    return "hook-protected-size";
+  }
+  if (msg.rfind("Immediate size depends on ", 0) == 0) {
+    return "unknown-register-width";
+  }
+  if (msg.rfind("Immediate width mismatch ", 0) == 0) {
+    return "immediate-width-mismatch";
+  }
+  if (msg.rfind("Branch target leaves current bank", 0) == 0) {
+    return "branch-outside-bank";
+  }
+  if (msg.rfind("Stack underflow:", 0) == 0) {
+    return "stack-underflow";
+  }
+  if (msg.rfind("Stack width mismatch ", 0) == 0) {
+    return "stack-width-mismatch";
+  }
+  if (msg.rfind("Hook at ", 0) == 0 &&
+      msg.find("returns with RTS instead of RTL") != std::string::npos) {
+    return "hook-return-mismatch";
+  }
+  if (msg.rfind("PHB/PLB imbalance ", 0) == 0) {
+    return "phb-plb-imbalance";
+  }
+  if (msg.rfind("Stack imbalance ", 0) == 0) {
+    return "stack-imbalance";
+  }
+  if (msg.rfind("Hook '", 0) == 0 &&
+      msg.find(" exited at ") != std::string::npos) {
+    return "hook-exit-width";
+  }
+  if (msg.rfind("Call/return mismatch ", 0) == 0) {
+    return "call-return-mismatch";
+  }
+  if (msg.rfind("Unused label: ", 0) == 0) {
+    return "unused-symbol";
+  }
+  if (msg == "ROM size returned out of range") {
+    return "rom-size-out-of-range";
+  }
+
+  // 3. Asar error/warning code from raw or message text, e.g. "(E5001):" or
+  //    "(Eunknown_command):".
+  static const std::regex kAsarCode(R"(\(([EW][A-Za-z0-9_]+)\)\s*:)");
+  std::smatch match;
+  const std::string& source_text = !diag.raw.empty() ? diag.raw : msg;
+  if (std::regex_search(source_text, match, kAsarCode) && match.size() >= 2) {
+    std::string code = match[1].str();
+    for (auto& ch : code) {
+      unsigned char uc = static_cast<unsigned char>(ch);
+      ch = (uc == '_') ? '-' : static_cast<char>(std::tolower(uc));
+    }
+    return "asar-" + code;
+  }
+
+  return diag.severity == DiagnosticSeverity::kError ? "asar-error"
+                                                     : "asar-warning";
+}
 
 std::string DiagnosticsToJson(const AssembleResult& result) {
   std::ostringstream out;
@@ -1555,6 +1655,726 @@ std::string SymbolsToJson(const AssembleResult& result) {
   out << "}";
 
   out << "}";
+  return out.str();
+}
+
+namespace {
+
+struct TableDirective {
+  bool present = false;
+  std::string name;
+  std::string symbol;
+  std::optional<int> stride;
+  std::optional<int> count;
+  std::optional<uint32_t> terminator;
+  std::optional<int> terminator_width;
+  int inferred_term_width = 0;
+  std::string fields_raw;
+  std::string note;
+  std::string parse_error;
+};
+
+std::optional<uint32_t> ParseUint32Token(std::string_view text,
+                                         int* inferred_width_out) {
+  std::string token = Trim(text);
+  if (token.empty()) {
+    return std::nullopt;
+  }
+  if (token.front() == '"' || token.front() == '\'') {
+    if (token.size() >= 2) {
+      token = token.substr(1, token.size() - 2);
+    }
+  }
+  bool is_hex = false;
+  size_t hex_digits = 0;
+  if (!token.empty() && token.front() == '$') {
+    is_hex = true;
+    hex_digits = token.size() - 1;
+    token = "0x" + token.substr(1);
+  } else if (token.size() > 2 && token[0] == '0' &&
+             (token[1] == 'x' || token[1] == 'X')) {
+    is_hex = true;
+    hex_digits = token.size() - 2;
+  }
+  try {
+    size_t consumed = 0;
+    unsigned long val = std::stoul(token, &consumed, 0);
+    if (consumed != token.size() || val > 0xFFFFFFFFul) {
+      return std::nullopt;
+    }
+    uint32_t uval = static_cast<uint32_t>(val);
+    if (inferred_width_out != nullptr) {
+      int width = 1;
+      if (uval > 0xFFFFFFu) {
+        width = 4;
+      } else if (uval > 0xFFFFu) {
+        width = 3;
+      } else if (uval > 0xFFu) {
+        width = 2;
+      }
+      if (is_hex && hex_digits > 0) {
+        int hex_width = static_cast<int>((hex_digits + 1) / 2);
+        if (hex_width > width) {
+          width = std::min(hex_width, 4);
+        }
+      }
+      *inferred_width_out = width;
+    }
+    return uval;
+  } catch (...) {
+    return std::nullopt;
+  }
+}
+
+bool ParseFieldTypeSpec(std::string_view raw, std::string* canonical_type,
+                        int* width_bytes) {
+  std::string tok = Trim(raw);
+  for (auto& c : tok) {
+    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  }
+  if (tok == "u8" || tok == "db" || tok == "byte" || tok == "1") {
+    *canonical_type = "u8";
+    *width_bytes = 1;
+    return true;
+  }
+  if (tok == "i8" || tok == "s8") {
+    *canonical_type = "i8";
+    *width_bytes = 1;
+    return true;
+  }
+  if (tok == "u16" || tok == "dw" || tok == "word" || tok == "2") {
+    *canonical_type = "u16";
+    *width_bytes = 2;
+    return true;
+  }
+  if (tok == "i16" || tok == "s16") {
+    *canonical_type = "i16";
+    *width_bytes = 2;
+    return true;
+  }
+  if (tok == "u24" || tok == "dl" || tok == "long" || tok == "ptr24" ||
+      tok == "3") {
+    *canonical_type = "u24";
+    *width_bytes = 3;
+    return true;
+  }
+  if (tok == "i24" || tok == "s24") {
+    *canonical_type = "i24";
+    *width_bytes = 3;
+    return true;
+  }
+  if (tok == "u32" || tok == "dd" || tok == "dword" || tok == "4") {
+    *canonical_type = "u32";
+    *width_bytes = 4;
+    return true;
+  }
+  if (tok == "i32" || tok == "s32") {
+    *canonical_type = "i32";
+    *width_bytes = 4;
+    return true;
+  }
+  auto width = ParseInt(tok);
+  if (width.has_value() && *width > 0) {
+    *canonical_type = "bytes";
+    *width_bytes = *width;
+    return true;
+  }
+  return false;
+}
+
+bool ParseFieldsList(std::string_view spec, std::vector<TableField>* fields_out,
+                     std::string* error_out) {
+  fields_out->clear();
+  std::string trimmed = Trim(spec);
+  if (trimmed.empty()) {
+    return true;
+  }
+  int offset = 0;
+  size_t pos = 0;
+  while (pos <= trimmed.size()) {
+    size_t comma = trimmed.find(',', pos);
+    std::string_view item =
+        (comma == std::string::npos)
+            ? std::string_view(trimmed).substr(pos)
+            : std::string_view(trimmed).substr(pos, comma - pos);
+    std::string item_str = Trim(item);
+    if (item_str.empty()) {
+      if (error_out) {
+        *error_out = "empty field entry in fields list";
+      }
+      return false;
+    }
+    size_t colon = item_str.find(':');
+    if (colon == std::string::npos) {
+      if (error_out) {
+        *error_out = "field '" + item_str + "' missing :width/type";
+      }
+      return false;
+    }
+    TableField field;
+    field.name = Trim(std::string_view(item_str).substr(0, colon));
+    std::string type_raw = Trim(std::string_view(item_str).substr(colon + 1));
+    if (field.name.empty()) {
+      if (error_out) {
+        *error_out = "field missing name before ':'";
+      }
+      return false;
+    }
+    if (!ParseFieldTypeSpec(type_raw, &field.type, &field.width)) {
+      if (error_out) {
+        *error_out = "invalid field type/width '" + type_raw + "' for field '" +
+                     field.name + "'";
+      }
+      return false;
+    }
+    field.offset = offset;
+    offset += field.width;
+    fields_out->push_back(std::move(field));
+    if (comma == std::string::npos) {
+      break;
+    }
+    pos = comma + 1;
+  }
+  return true;
+}
+
+TableDirective ParseTableDirective(std::string_view line) {
+  TableDirective directive;
+  auto semicolon = line.find(';');
+  if (semicolon == std::string_view::npos) {
+    return directive;
+  }
+  std::string_view comment = line.substr(semicolon + 1);
+  size_t search_from = 0;
+  size_t table_pos = std::string_view::npos;
+  while (search_from < comment.size()) {
+    size_t pos = comment.find("@table", search_from);
+    if (pos == std::string_view::npos) {
+      break;
+    }
+    bool left_ok = (pos == 0) ||
+                   std::isspace(static_cast<unsigned char>(comment[pos - 1]));
+    bool right_ok =
+        (pos + 6 == comment.size()) ||
+        std::isspace(static_cast<unsigned char>(comment[pos + 6]));
+    if (left_ok && right_ok) {
+      table_pos = pos;
+      break;
+    }
+    search_from = pos + 6;
+  }
+  if (table_pos == std::string_view::npos) {
+    return directive;
+  }
+  directive.present = true;
+  std::string_view tail = comment.substr(table_pos + 6);
+
+  size_t i = 0;
+  while (i < tail.size()) {
+    while (i < tail.size() &&
+           std::isspace(static_cast<unsigned char>(tail[i]))) {
+      ++i;
+    }
+    if (i >= tail.size()) {
+      break;
+    }
+    size_t key_start = i;
+    while (i < tail.size() && tail[i] != '=' &&
+           !std::isspace(static_cast<unsigned char>(tail[i]))) {
+      ++i;
+    }
+    if (i >= tail.size() || tail[i] != '=') {
+      while (i < tail.size() &&
+             !std::isspace(static_cast<unsigned char>(tail[i]))) {
+        ++i;
+      }
+      continue;
+    }
+    std::string key = std::string(tail.substr(key_start, i - key_start));
+    ++i;
+    while (i < tail.size() &&
+           std::isspace(static_cast<unsigned char>(tail[i]))) {
+      ++i;
+    }
+    if (i >= tail.size()) {
+      break;
+    }
+    char quote = 0;
+    if (tail[i] == '"' || tail[i] == '\'') {
+      quote = tail[i];
+      ++i;
+    }
+    size_t value_start = i;
+    if (quote) {
+      while (i < tail.size() && tail[i] != quote) {
+        ++i;
+      }
+    } else {
+      while (i < tail.size() &&
+             !std::isspace(static_cast<unsigned char>(tail[i]))) {
+        ++i;
+      }
+    }
+    std::string value = std::string(tail.substr(value_start, i - value_start));
+    if (quote && i < tail.size()) {
+      ++i;
+    }
+
+    for (auto& c : key) {
+      c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    if (key == "name") {
+      directive.name = value;
+    } else if (key == "symbol" || key == "label") {
+      directive.symbol = value;
+    } else if (key == "stride") {
+      directive.stride = ParseInt(value);
+      if (!directive.stride.has_value() && directive.parse_error.empty()) {
+        directive.parse_error = "invalid stride value '" + value + "'";
+      }
+    } else if (key == "count") {
+      directive.count = ParseInt(value);
+      if (!directive.count.has_value() && directive.parse_error.empty()) {
+        directive.parse_error = "invalid count value '" + value + "'";
+      }
+    } else if (key == "terminator" || key == "term") {
+      directive.terminator =
+          ParseUint32Token(value, &directive.inferred_term_width);
+      if (!directive.terminator.has_value() && directive.parse_error.empty()) {
+        directive.parse_error = "invalid terminator value '" + value + "'";
+      }
+    } else if (key == "term_width" || key == "terminator_width") {
+      directive.terminator_width = ParseInt(value);
+      if (!directive.terminator_width.has_value() &&
+          directive.parse_error.empty()) {
+        directive.parse_error = "invalid term_width value '" + value + "'";
+      }
+    } else if (key == "fields") {
+      directive.fields_raw = value;
+    } else if (key == "note") {
+      directive.note = value;
+    }
+  }
+  return directive;
+}
+
+std::string ExtractLineLabel(const std::string& code) {
+  static const std::regex kLabelRe(R"(^#?([A-Za-z_][A-Za-z0-9_]*)\s*:)");
+  std::smatch match;
+  if (std::regex_search(code, match, kLabelRe) && match.size() >= 2) {
+    return match[1].str();
+  }
+  return {};
+}
+
+bool ExtractLineDefine(const std::string& code, std::string* name_out,
+                       uint32_t* addr_out) {
+  static const std::regex kDefineRe(
+      R"(^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(\$[0-9A-Fa-f]+|0[xX][0-9A-Fa-f]+|[0-9]+)\b)");
+  std::smatch match;
+  if (!std::regex_search(code, match, kDefineRe) || match.size() < 3) {
+    return false;
+  }
+  auto val = ParseUint32Token(match[2].str(), nullptr);
+  if (!val.has_value()) {
+    return false;
+  }
+  *name_out = match[1].str();
+  *addr_out = *val;
+  return true;
+}
+
+std::optional<int> MeasureTerminatedEntries(const std::vector<uint8_t>& rom,
+                                            uint32_t pc, int stride,
+                                            uint32_t terminator,
+                                            int term_width) {
+  if (rom.empty() || stride <= 0 || term_width <= 0 || term_width > 4) {
+    return std::nullopt;
+  }
+  const size_t rom_size = rom.size();
+  const uint32_t mask =
+      (term_width >= 4) ? 0xFFFFFFFFu : ((1u << (term_width * 8)) - 1u);
+  const uint32_t expected = terminator & mask;
+  constexpr int kMaxEntries = 65536;
+  for (int count = 0; count < kMaxEntries; ++count) {
+    size_t pos = static_cast<size_t>(pc) +
+                 static_cast<size_t>(count) * static_cast<size_t>(stride);
+    if (pos + static_cast<size_t>(term_width) > rom_size) {
+      return std::nullopt;
+    }
+    uint32_t actual = 0;
+    for (int b = 0; b < term_width; ++b) {
+      actual |= static_cast<uint32_t>(rom[pos + static_cast<size_t>(b)])
+                << (b * 8);
+    }
+    if (actual == expected) {
+      return count;
+    }
+  }
+  return std::nullopt;
+}
+
+}  // namespace
+
+std::vector<TableRecord> ExtractTables(const AssembleResult& result) {
+  std::vector<TableRecord> records;
+
+  std::unordered_map<std::string, uint32_t> exact_labels;
+  exact_labels.reserve(result.labels.size());
+  for (const auto& label : result.labels) {
+    if (!label.name.empty()) {
+      exact_labels.emplace(label.name, label.address);
+    }
+  }
+
+  std::unordered_map<int, std::vector<SourceMapEntry>> entries_by_file;
+  for (const auto& entry : result.source_map.entries) {
+    entries_by_file[entry.file_id].push_back(entry);
+  }
+  for (auto& kv : entries_by_file) {
+    std::sort(kv.second.begin(), kv.second.end(),
+              [](const SourceMapEntry& a, const SourceMapEntry& b) {
+                if (a.line != b.line) {
+                  return a.line < b.line;
+                }
+                return a.address < b.address;
+              });
+  }
+
+  auto source_map_addr = [&](int file_id,
+                             int target_line) -> std::optional<uint32_t> {
+    auto it = entries_by_file.find(file_id);
+    if (it == entries_by_file.end()) {
+      return std::nullopt;
+    }
+    for (const auto& entry : it->second) {
+      if (entry.line >= target_line && entry.line <= target_line + 16) {
+        return entry.address;
+      }
+    }
+    return std::nullopt;
+  };
+
+  auto resolve_symbol =
+      [&](const std::string& candidate, int file_id,
+          int target_line) -> std::optional<std::pair<std::string, uint32_t>> {
+    if (candidate.empty()) {
+      return std::nullopt;
+    }
+    auto exact = exact_labels.find(candidate);
+    if (exact != exact_labels.end()) {
+      return std::make_pair(exact->first, exact->second);
+    }
+    std::vector<std::pair<std::string, uint32_t>> matches;
+    const size_t suffix_len = candidate.size();
+    for (const auto& label : result.labels) {
+      if (label.name.size() > suffix_len + 1 &&
+          label.name[label.name.size() - suffix_len - 1] == '_' &&
+          label.name.compare(label.name.size() - suffix_len, suffix_len,
+                             candidate) == 0) {
+        matches.emplace_back(label.name, label.address);
+      }
+    }
+    if (matches.empty()) {
+      return std::nullopt;
+    }
+    if (matches.size() == 1) {
+      return matches.front();
+    }
+    auto sm_addr = source_map_addr(file_id, target_line);
+    if (sm_addr.has_value()) {
+      uint32_t key = RomKey(*sm_addr);
+      for (const auto& match : matches) {
+        if (RomKey(match.second) == key) {
+          return match;
+        }
+      }
+    }
+    return matches.front();
+  };
+
+  std::vector<SourceFile> files = result.source_map.files;
+  std::sort(files.begin(), files.end(),
+            [](const SourceFile& a, const SourceFile& b) {
+              return a.id < b.id;
+            });
+
+  for (const auto& file : files) {
+    std::ifstream in(file.path);
+    if (!in.is_open()) {
+      continue;
+    }
+    std::vector<std::string> lines;
+    std::string line;
+    while (std::getline(in, line)) {
+      lines.push_back(line);
+    }
+    const std::string display_path = DisplayPath(file.path);
+
+    for (size_t i = 0; i < lines.size(); ++i) {
+      TableDirective directive = ParseTableDirective(lines[i]);
+      if (!directive.present) {
+        continue;
+      }
+
+      TableRecord rec;
+      rec.filename = file.path;
+      rec.line = static_cast<int>(i) + 1;
+      rec.note = directive.note;
+
+      std::string source_label = directive.symbol;
+      std::optional<uint32_t> inline_addr;
+      int target_line = rec.line;
+
+      if (source_label.empty()) {
+        std::string code = StripComment(lines[i]);
+        if (!code.empty()) {
+          std::string def_name;
+          uint32_t def_addr = 0;
+          if (ExtractLineDefine(code, &def_name, &def_addr)) {
+            source_label = def_name;
+            inline_addr = def_addr;
+          } else {
+            std::string lbl = ExtractLineLabel(code);
+            if (!lbl.empty()) {
+              source_label = lbl;
+            } else if (auto org_val = OrgValue(code); org_val.has_value()) {
+              inline_addr = *org_val;
+            }
+          }
+        }
+        if (source_label.empty()) {
+          size_t limit = std::min(lines.size(), i + 9);
+          for (size_t j = i + 1; j < limit; ++j) {
+            if (ParseTableDirective(lines[j]).present) {
+              break;
+            }
+            std::string next_code = StripComment(lines[j]);
+            if (next_code.empty()) {
+              continue;
+            }
+            std::string def_name;
+            uint32_t def_addr = 0;
+            if (ExtractLineDefine(next_code, &def_name, &def_addr)) {
+              source_label = def_name;
+              inline_addr = def_addr;
+              target_line = static_cast<int>(j) + 1;
+              break;
+            }
+            std::string lbl = ExtractLineLabel(next_code);
+            if (!lbl.empty()) {
+              source_label = lbl;
+              target_line = static_cast<int>(j) + 1;
+              break;
+            }
+            if (auto org_val = OrgValue(next_code); org_val.has_value()) {
+              inline_addr = *org_val;
+              target_line = static_cast<int>(j) + 1;
+              continue;
+            }
+            target_line = static_cast<int>(j) + 1;
+            break;
+          }
+        }
+      }
+
+      auto resolved = resolve_symbol(source_label, file.id, target_line);
+      if (!resolved.has_value() && !directive.name.empty() &&
+          directive.name != source_label) {
+        resolved = resolve_symbol(directive.name, file.id, target_line);
+      }
+      if (resolved.has_value()) {
+        rec.symbol = resolved->first;
+        rec.address = resolved->second;
+      } else if (inline_addr.has_value()) {
+        rec.address = *inline_addr;
+      } else if (auto sm_addr = source_map_addr(file.id, target_line);
+                 sm_addr.has_value()) {
+        rec.address = *sm_addr;
+      }
+
+      if (!directive.name.empty()) {
+        rec.name = directive.name;
+      } else if (!source_label.empty()) {
+        rec.name = source_label;
+      } else if (!rec.symbol.empty()) {
+        rec.name = rec.symbol;
+      } else if (rec.address.has_value()) {
+        rec.name = HexAddress(*rec.address);
+      } else {
+        rec.name = "unnamed";
+      }
+
+      if (rec.address.has_value()) {
+        rec.pc = SnesToPcForMapper(*rec.address, result.mapper);
+      }
+      rec.source = display_path + ":" + std::to_string(target_line);
+      rec.stride = directive.stride.value_or(0);
+      rec.count = directive.count;
+      rec.terminator = directive.terminator;
+      if (rec.terminator.has_value()) {
+        rec.terminator_width =
+            directive.terminator_width.value_or(directive.inferred_term_width);
+        if (rec.terminator_width <= 0) {
+          rec.terminator_width = 1;
+        }
+      }
+
+      std::string fields_err;
+      bool fields_ok =
+          ParseFieldsList(directive.fields_raw, &rec.fields, &fields_err);
+
+      if (!directive.parse_error.empty()) {
+        rec.validation_rule = "table-annotation-invalid";
+        rec.validation_error =
+            "Table '" + rec.name + "': " + directive.parse_error;
+      } else if (!fields_ok) {
+        rec.validation_rule = "table-annotation-invalid";
+        rec.validation_error = "Table '" + rec.name + "': " + fields_err;
+      } else if (rec.stride <= 0) {
+        rec.validation_rule = "table-annotation-invalid";
+        rec.validation_error =
+            "Table '" + rec.name + "' missing positive stride";
+      } else if (!rec.count.has_value() && !rec.terminator.has_value()) {
+        rec.validation_rule = "table-annotation-invalid";
+        rec.validation_error =
+            "Table '" + rec.name + "' must specify count or terminator";
+      } else if (rec.count.has_value() && *rec.count < 0) {
+        rec.validation_rule = "table-annotation-invalid";
+        rec.validation_error =
+            "Table '" + rec.name + "' count must be non-negative";
+      } else if (rec.terminator.has_value() &&
+                 (rec.terminator_width < 1 || rec.terminator_width > 4)) {
+        rec.validation_rule = "table-annotation-invalid";
+        rec.validation_error =
+            "Table '" + rec.name + "' term_width must be between 1 and 4";
+      } else if (!rec.fields.empty()) {
+        int field_sum = 0;
+        for (const auto& f : rec.fields) {
+          field_sum += f.width;
+        }
+        if (field_sum != rec.stride) {
+          rec.validation_rule = "table-stride-mismatch";
+          rec.validation_error = "Table '" + rec.name +
+                                 "' field widths sum to " +
+                                 std::to_string(field_sum) +
+                                 " bytes, but stride=" +
+                                 std::to_string(rec.stride);
+        }
+      }
+
+      records.push_back(std::move(rec));
+    }
+  }
+
+  std::stable_sort(records.begin(), records.end(),
+                   [](const TableRecord& a, const TableRecord& b) {
+                     uint32_t addr_a = a.address.value_or(0xFFFFFFFFu);
+                     uint32_t addr_b = b.address.value_or(0xFFFFFFFFu);
+                     if (addr_a != addr_b) {
+                       return addr_a < addr_b;
+                     }
+                     if (a.name != b.name) {
+                       return a.name < b.name;
+                     }
+                     return a.source < b.source;
+                   });
+  return records;
+}
+
+std::string TablesToJson(const AssembleResult& result,
+                         const std::string& rom_path,
+                         const std::string& rom_sha256, uint64_t rom_size) {
+  const auto records = ExtractTables(result);
+
+  std::ostringstream out;
+  out << "{\"version\":1,\"mapper\":\"" << MapperName(result.mapper) << "\"";
+  if (!rom_path.empty()) {
+    out << ",\"rom\":{\"path\":\"" << EscapeJson(rom_path) << "\"";
+    if (!rom_sha256.empty()) {
+      out << ",\"sha256\":\"" << rom_sha256 << "\",\"size\":" << rom_size;
+    }
+    out << "}";
+  }
+  out << ",\"tables\":[";
+  bool first_table = true;
+  for (const auto& rec : records) {
+    if (!first_table) {
+      out << ',';
+    }
+    first_table = false;
+    out << "{\"name\":\"" << EscapeJson(rec.name) << "\"";
+    if (!rec.symbol.empty()) {
+      out << ",\"symbol\":\"" << EscapeJson(rec.symbol) << "\"";
+    }
+    if (rec.address.has_value()) {
+      out << ",\"address\":\"" << HexAddress(*rec.address) << "\"";
+      out << ",\"snes\":\"$";
+      AppendHexWidth(&out, (*rec.address >> 16) & 0xFFu, 2);
+      out << ":";
+      AppendHexWidth(&out, *rec.address & 0xFFFFu, 4);
+      out << "\"";
+    } else {
+      out << ",\"address\":null,\"snes\":null";
+    }
+    if (rec.pc.has_value()) {
+      out << ",\"pc\":\"0x";
+      AppendHexWidth(&out, *rec.pc, 6);
+      out << "\"";
+    } else {
+      out << ",\"pc\":null";
+    }
+    out << ",\"stride\":" << rec.stride;
+    if (rec.count.has_value()) {
+      out << ",\"count\":" << *rec.count;
+    }
+    std::optional<int> measured_count;
+    if (rec.terminator.has_value()) {
+      out << ",\"terminator\":\"0x";
+      AppendHexWidth(&out, *rec.terminator,
+                     std::max(1, std::min(rec.terminator_width, 4)) * 2);
+      out << "\",\"terminator_width\":" << rec.terminator_width;
+      if (!rec.count.has_value() && rec.pc.has_value() &&
+          !result.rom_data.empty()) {
+        measured_count = MeasureTerminatedEntries(
+            result.rom_data, *rec.pc, rec.stride, *rec.terminator,
+            rec.terminator_width);
+        if (measured_count.has_value()) {
+          out << ",\"measured_count\":" << *measured_count;
+        }
+      }
+    }
+    if (rec.count.has_value() && rec.stride > 0) {
+      out << ",\"total_bytes\":"
+          << (static_cast<uint64_t>(*rec.count) *
+              static_cast<uint64_t>(rec.stride));
+    } else if (measured_count.has_value() && rec.stride > 0) {
+      out << ",\"total_bytes\":"
+          << (static_cast<uint64_t>(*measured_count) *
+                  static_cast<uint64_t>(rec.stride) +
+              static_cast<uint64_t>(rec.terminator_width));
+    }
+    out << ",\"fields\":[";
+    bool first_field = true;
+    for (const auto& field : rec.fields) {
+      if (!first_field) {
+        out << ',';
+      }
+      first_field = false;
+      out << "{\"name\":\"" << EscapeJson(field.name) << "\",\"type\":\""
+          << EscapeJson(field.type) << "\",\"width\":" << field.width
+          << ",\"offset\":" << field.offset << "}";
+    }
+    out << "]";
+    if (!rec.note.empty()) {
+      out << ",\"note\":\"" << EscapeJson(rec.note) << "\"";
+    }
+    if (!rec.source.empty()) {
+      out << ",\"source\":\"" << EscapeJson(rec.source) << "\"";
+    }
+    out << "}";
+  }
+  out << "]}";
   return out.str();
 }
 

@@ -118,6 +118,29 @@ bool IsReturnMnemonic(std::string_view mn) {
   return mn == "RTS" || mn == "RTL" || mn == "RTI";
 }
 
+bool IsValueLoadPea(const std::vector<uint8_t>& rom, int pc, int blk_end_pc) {
+  // Model immediate DBR/DP setup (`PEA $xxxx : PLB [: PLB]` and
+  // `PEA $xxxx : PLD`) while leaving synthetic return-address pushes
+  // (`PEA .ret-1 : JML/JMP/...`) untracked.
+  if (pc + 3 >= blk_end_pc) {
+    return false;
+  }
+  uint8_t next_op = rom[pc + 3];
+  return next_op == 0xAB || next_op == 0x2B;  // PLB or PLD
+}
+
+bool IsDataPushPei(const std::vector<uint8_t>& rom, int pc, int blk_end_pc) {
+  // `PEI ($dp)` always pushes 2 bytes; skip synthetic jump/return trampolines.
+  if (pc + 2 < blk_end_pc) {
+    uint8_t next_op = rom[pc + 2];
+    if (next_op == 0x5C || next_op == 0x4C ||
+        next_op == 0x6B || next_op == 0x60) {
+      return false;  // JML, JMP, RTL, RTS
+    }
+  }
+  return true;
+}
+
 bool IsHookAddress(const std::vector<Hook>& hooks, uint32_t address) {
   // hooks.json uses the org address ($00 bank); written blocks use the
   // FastROM mirror ($80 bank). Compare without the mirror bit.
@@ -1221,6 +1244,21 @@ LintResult RunLint(const AssembleResult& result, const LintOptions& options) {
           state.stack.push_back({'P', 1, snes});
           state.saved_mx.emplace_back(state.m_known ? state.m_width : 0,
                                       state.x_known ? state.x_width : 0);
+        } else if (opcode == 0xF4) {  // PEA abs (always pushes 2 bytes)
+          if (IsValueLoadPea(result.rom_data, pc, blk_end_pc)) {
+            state.stack.push_back({'E', 2, snes});
+          }
+        } else if (opcode == 0xD4) {  // PEI (dp) (always pushes 2 bytes)
+          if (IsDataPushPei(result.rom_data, pc, blk_end_pc)) {
+            state.stack.push_back({'I', 2, snes});
+          }
+        } else if (opcode == 0xAB && !state.stack.empty() &&
+                   state.stack.back().reg == 'E') {  // PLB from PEA
+          if (state.stack.back().width_bytes > 1) {
+            state.stack.back().width_bytes--;
+          } else {
+            state.stack.pop_back();
+          }
         } else if (IsPullMnemonic(mn)) {
           int pull_width = 1;
           if (opcode == 0x68) pull_width = m_width;       // PLA

@@ -1672,6 +1672,26 @@ LintResult RunLint(const AssembleResult& result, const LintOptions& options) {
     }
   }
 
+  // @table annotation validation
+  if (options.check_table_annotations) {
+    const auto tables = ExtractTables(result);
+    for (const auto& table : tables) {
+      if (table.validation_error.empty()) {
+        continue;
+      }
+      const std::string rule = table.validation_rule.empty()
+                                   ? "table-annotation-invalid"
+                                   : table.validation_rule;
+      Diagnostic diag;
+      diag.severity = DiagnosticSeverity::kWarning;
+      diag.message = "[" + rule + "] " + table.validation_error;
+      diag.filename = table.filename;
+      diag.line = table.line;
+      diag.column = 1;
+      out.diagnostics.push_back(std::move(diag));
+    }
+  }
+
   // Unused Symbol Detection
   if (options.warn_unused_symbols) {
     for (const auto& label : result.labels) {

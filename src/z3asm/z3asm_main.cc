@@ -45,6 +45,7 @@ const char* kColorBold = "\033[1m";
       kLint,
       kHooks,
       kAnnotations,
+      kTables,
     } kind;
     std::string path;
   };
@@ -99,6 +100,7 @@ void PrintUsage(const char* name) {
       << "                                     --emit=lint.json\n"
       << "                                     --emit=hooks.json\n"
       << "                                     --emit=annotations.json\n"
+      << "                                     --emit=tables.json\n"
       << "  --lint-m-width=<8|16>    Default M width for lint (bytes)\n"
       << "  --lint-x-width=<8|16>    Default X width for lint (bytes)\n"
       << "  --lint-no-unknown-width  Disable M/X unknown width warnings\n"
@@ -283,6 +285,9 @@ std::optional<EmitTarget::Kind> ParseEmitKind(const std::string& kind,
   }
   if (kind == "annotations") {
     return EmitTarget::Kind::kAnnotations;
+  }
+  if (kind == "tables") {
+    return EmitTarget::Kind::kTables;
   }
   return std::nullopt;
 }
@@ -1118,7 +1123,8 @@ int main(int argc, const char* argv[]) {
     return kind == EmitTarget::Kind::kDiagnostics ||
            kind == EmitTarget::Kind::kLint ||
            kind == EmitTarget::Kind::kHooks ||
-           kind == EmitTarget::Kind::kAnnotations;
+           kind == EmitTarget::Kind::kAnnotations ||
+           kind == EmitTarget::Kind::kTables;
   };
 
   for (const auto& emit : options.emits) {
@@ -1178,6 +1184,17 @@ int main(int argc, const char* argv[]) {
       case EmitTarget::Kind::kAnnotations:
         contents = z3dk::AnnotationsToJson(result);
         break;
+      case EmitTarget::Kind::kTables: {
+        std::string rom_sha256;
+        uint64_t rom_size = 0;
+        if (result.success && !options.rom_path.empty()) {
+          rom_sha256 = z3dk::Sha256Hex(result.rom_data);
+          rom_size = result.rom_data.size();
+        }
+        contents = z3dk::TablesToJson(result, options.rom_path, rom_sha256,
+                                      rom_size);
+        break;
+      }
     }
     if (!z3dk::WriteTextFile(emit.path, contents, &error)) {
       std::cerr << error << "\n";

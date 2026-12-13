@@ -616,3 +616,379 @@ def test_org_override_macro_body_def_and_call_site(
     assert all(pathlib.Path(c["file"]).name == "calls.asm" for c in collisions), collisions
     assert "macros.asm:5" in [c for c in collisions if c["line"] == 1][0]["message"], collisions
     assert "macros.asm:9" in [c for c in collisions if c["line"] == 3][0]["message"], collisions
+
+
+def _run_diagnostics_files(
+    z3asm: pathlib.Path,
+    files: dict[str, str],
+    extra_args: list[str] | None = None,
+    entry: str = "main.asm",
+) -> dict:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = pathlib.Path(tmp).resolve()
+        for rel_path, contents in files.items():
+            target = root / rel_path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(contents)
+
+        rom_path = root / "out.sfc"
+        diag_path = root / "diagnostics.json"
+        rom_path.write_bytes(b"\x00" * 0x80000)
+
+        cmd = [
+            str(z3asm),
+            str(root / entry),
+            str(rom_path),
+            f"--emit={diag_path}",
+        ]
+        if extra_args:
+            cmd.extend(extra_args)
+
+        proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        return json.loads(diag_path.read_text())
+
+
+def test_org_collision_folds_consecutive_macro_fanout(
+    z3asm_path: pathlib.Path,
+) -> None:
+    # Example: alternating plain writes and macro calls under one colliding org
+    # (same pattern as Oracle Music/lost_woods_v2.asm) fold into one diagnostic.
+    folded = _run_lint_files(
+        z3asm_path,
+        {
+            "main.asm": (
+                "lorom\n"
+                'incsrc "macros.asm"\n'
+                'incsrc "base.asm"\n'
+                'incsrc "song.asm"\n'
+            ),
+            "macros.asm": (
+                "macro Note(val)\n"
+                "  db <val>\n"
+                "endmacro\n"
+            ),
+            "base.asm": (
+                "org $008000\n"
+                "  fillbyte $00 : fill 16\n"
+            ),
+            "song.asm": (
+                "org $008000\n"
+                "  dw $1234\n"
+                "  %Note($10)\n"
+                "  %Note($20)\n"
+                "  db $30\n"
+                "  %Note($40)\n"
+                "  db $50\n"
+            ),
+        },
+    )
+    assert folded["success"] is False, folded
+    collisions = _org_collisions(folded)
+    assert len(collisions) == 1, folded
+    err = collisions[0]
+    assert pathlib.Path(err["file"]).name == "song.asm", err
+    assert err["line"] == 2, err
+    assert "$008000-$00800F" in err["message"], err
+    assert "$008000-$008006" in err["message"], err
+    assert "base.asm:2" in err["message"], err
+    assert "first call " in err["message"], err
+    assert "song.asm:2, +5 more through " in err["message"], err
+    assert "song.asm:7" in err["message"], err
+
+    # Control A: marking the colliding org with @org-override suppresses it.
+    clean = _run_lint_files(
+        z3asm_path,
+        {
+            "main.asm": (
+                "lorom\n"
+                'incsrc "macros.asm"\n'
+                'incsrc "base.asm"\n'
+                'incsrc "song.asm"\n'
+            ),
+            "macros.asm": (
+                "macro Note(val)\n"
+                "  db <val>\n"
+                "endmacro\n"
+            ),
+            "base.asm": (
+                "org $008000\n"
+                "  fillbyte $00 : fill 16\n"
+            ),
+            "song.asm": (
+                "org $008000 ; @org-override\n"
+                "  dw $1234\n"
+                "  %Note($10)\n"
+                "  %Note($20)\n"
+                "  db $30\n"
+                "  %Note($40)\n"
+                "  db $50\n"
+            ),
+        },
+    )
+    assert clean["success"] is True, clean
+    assert _org_collisions(clean) == [], clean
+
+    # Control B: an intervening overridden call breaks folding into two hits.
+    split = _run_lint_files(
+        z3asm_path,
+        {
+            "main.asm": (
+                "lorom\n"
+                'incsrc "macros.asm"\n'
+                'incsrc "base.asm"\n'
+                'incsrc "calls.asm"\n'
+            ),
+            "macros.asm": (
+                "macro Note(val)\n"
+                "  db <val>\n"
+                "endmacro\n"
+            ),
+            "base.asm": (
+                "org $008000\n"
+                "  fillbyte $00 : fill 16\n"
+            ),
+            "calls.asm": (
+                "org $008000\n"
+                "  %Note($10)\n"
+                "  %Note($20) ; @org-override\n"
+                "  %Note($30)\n"
+            ),
+        },
+    )
+    assert split["success"] is False, split
+    split_collisions = _org_collisions(split)
+    assert len(split_collisions) == 2, split
+    assert [c["line"] for c in split_collisions] == [2, 4], split_collisions
+    assert all("first call " not in c["message"] for c in split_collisions), split_collisions
+
+
+def test_org_override_resets_at_incsrc_return(
+    z3asm_path: pathlib.Path,
+) -> None:
+    # Example A: org ; @org-override inside an included file must not leak out
+    # to subsequent writes in the caller after incsrc returns.
+    leaked = _run_lint_files(
+        z3asm_path,
+        {
+            "main.asm": (
+                "lorom\n"
+                'incsrc "base.asm"\n'
+                'incsrc "child_override.asm"\n'
+                "db $BB\n"
+            ),
+            "base.asm": (
+                "org $008000\n"
+                "  db $01, $02, $03, $04\n"
+            ),
+            "child_override.asm": (
+                "org $008000 ; @org-override\n"
+                "  db $AA\n"
+            ),
+        },
+    )
+    assert leaked["success"] is False, leaked
+    collisions = _org_collisions(leaked)
+    assert len(collisions) == 1, leaked
+    err = collisions[0]
+    assert pathlib.Path(err["file"]).name == "main.asm", err
+    assert err["line"] == 4, err
+    assert "$008001-$008001" in err["message"], err
+    assert "base.asm:2" in err["message"], err
+
+    # Example B: parent had org ; @org-override, child re-orgs elsewhere; after
+    # incsrc returns, parent continuation at the child's PC is not overridden.
+    reorged = _run_lint_files(
+        z3asm_path,
+        {
+            "main.asm": (
+                "lorom\n"
+                'incsrc "base.asm"\n'
+                "org $008000 ; @org-override\n"
+                "  db $AA\n"
+                'incsrc "reorg.asm"\n'
+                "db $DD\n"
+            ),
+            "base.asm": (
+                "org $008000\n"
+                "  db $01, $02\n"
+                "org $008100\n"
+                "  db $03, $04\n"
+            ),
+            "reorg.asm": (
+                "org $008100 ; @org-override\n"
+                "  db $CC\n"
+            ),
+        },
+    )
+    assert reorged["success"] is False, reorged
+    reorg_collisions = _org_collisions(reorged)
+    assert len(reorg_collisions) == 1, reorged
+    assert pathlib.Path(reorg_collisions[0]["file"]).name == "main.asm", reorg_collisions
+    assert reorg_collisions[0]["line"] == 6, reorg_collisions
+    assert "$008101-$008101" in reorg_collisions[0]["message"], reorg_collisions
+
+    # Control: pure data fragment incsrc (no org inside child) preserves the
+    # caller's active org ; @org-override across the include.
+    clean = _run_lint_files(
+        z3asm_path,
+        {
+            "main.asm": (
+                "lorom\n"
+                'incsrc "base.asm"\n'
+                "org $008000 ; @org-override\n"
+                '  incsrc "data_chunk.asm"\n'
+                "  db $BB\n"
+            ),
+            "base.asm": (
+                "org $008000\n"
+                "  db $01, $02, $03\n"
+            ),
+            "data_chunk.asm": (
+                "db $AA\n"
+            ),
+        },
+    )
+    assert clean["success"] is True, clean
+    assert _org_collisions(clean) == [], clean
+
+
+def test_org_override_eum_masking_order(z3asm_path: pathlib.Path) -> None:
+    # Example: E unmarked $8000-$8001, then U unmarked $8001, then M marked
+    # $8000-$8007. A later marked wide write must not mask U colliding with E.
+    colliding = _run_lint_files(
+        z3asm_path,
+        {
+            "main.asm": (
+                "lorom\n"
+                'incsrc "e.asm"\n'
+                'incsrc "u.asm"\n'
+                'incsrc "m.asm"\n'
+            ),
+            "e.asm": (
+                "org $008000\n"
+                "  db $01, $02\n"
+            ),
+            "u.asm": (
+                "org $008001\n"
+                "  db $22\n"
+            ),
+            "m.asm": (
+                "org $008000 ; @org-override\n"
+                "  fillbyte $33 : fill 8\n"
+            ),
+        },
+    )
+    assert colliding["success"] is False, colliding
+    collisions = _org_collisions(colliding)
+    assert len(collisions) == 1, colliding
+    err = collisions[0]
+    assert pathlib.Path(err["file"]).name == "u.asm", err
+    assert err["line"] == 2, err
+    assert "$008000-$008001" in err["message"], err
+    assert "$008001-$008001" in err["message"], err
+    assert "e.asm:2" in err["message"], err
+
+    # Control: when U is also marked with @org-override, no collision remains.
+    clean = _run_lint_files(
+        z3asm_path,
+        {
+            "main.asm": (
+                "lorom\n"
+                'incsrc "e.asm"\n'
+                'incsrc "u.asm"\n'
+                'incsrc "m.asm"\n'
+            ),
+            "e.asm": (
+                "org $008000\n"
+                "  db $01, $02\n"
+            ),
+            "u.asm": (
+                "org $008001 ; @org-override\n"
+                "  db $22\n"
+            ),
+            "m.asm": (
+                "org $008000 ; @org-override\n"
+                "  fillbyte $33 : fill 8\n"
+            ),
+        },
+    )
+    assert clean["success"] is True, clean
+    assert _org_collisions(clean) == [], clean
+
+
+def test_org_override_unsupported_placement_warns(
+    z3asm_path: pathlib.Path,
+) -> None:
+    # Example: unsupported placements (db, incsrc, above if, blank line, EOF)
+    # emit Wunused_org_override (asar-wunused-org-override).
+    warned = _run_diagnostics_files(
+        z3asm_path,
+        {
+            "inc.asm": "db $00\n",
+            "main.asm": (
+                "lorom\n"
+                "org $008000\n"
+                "  db $01 ; @org-override\n"
+                'incsrc "inc.asm" ; @org-override\n'
+                "; @org-override\n"
+                "if 1\n"
+                "  db $02\n"
+                "endif\n"
+                "; @org-override\n"
+                "\n"
+                "db $03\n"
+                "; @org-override\n"
+            ),
+        },
+    )
+    assert warned["success"] is True, warned
+    unused = [
+        w for w in warned.get("warnings", [])
+        if w.get("rule_id") == "asar-wunused-org-override"
+    ]
+    assert len(unused) == 5, warned
+    raws = [w.get("raw", "") for w in unused]
+    assert any("main.asm:3:" in r for r in raws), raws
+    assert any("main.asm:4:" in r for r in raws), raws
+    assert any("main.asm:6:" in r for r in raws), raws
+    assert any("main.asm:10:" in r for r in raws), raws
+    assert all("main.asm" in r for r in raws), raws
+
+    # Control: all four supported placements and disabled if 0 emit zero warnings.
+    clean = _run_diagnostics_files(
+        z3asm_path,
+        {
+            "main.asm": (
+                "lorom\n"
+                "macro WriteVal(v) ; @org-override\n"
+                "  db <v>\n"
+                "endmacro\n"
+                "macro PlainVal(v)\n"
+                "  db <v>\n"
+                "endmacro\n"
+                "org $008000 ; @org-override\n"
+                "  db $01\n"
+                "; @org-override\n"
+                "org $008001\n"
+                "  db $02\n"
+                "pushpc ; @org-override\n"
+                "  org $008002\n"
+                "  db $03\n"
+                "pullpc\n"
+                "org $008003\n"
+                "  %WriteVal($04)\n"
+                "  %PlainVal($05) ; @org-override\n"
+                "if 0\n"
+                "  db $FF ; @org-override\n"
+                "  ; @org-override\n"
+                "endif\n"
+            ),
+        },
+    )
+    assert clean["success"] is True, clean
+    clean_unused = [
+        w for w in clean.get("warnings", [])
+        if w.get("rule_id") == "asar-wunused-org-override"
+    ]
+    assert clean_unused == [], clean

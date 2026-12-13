@@ -51,7 +51,10 @@ static constexpr unsigned char kLineMetaOrgOverride = 0x02;
 
 extern bool pending_org_override;
 extern bool current_line_org_override;
+extern bool current_line_org_override_used;
 extern bool current_macro_override;
+extern bool current_org_override;
+extern unsigned int current_org_epoch;
 
 struct ScopedPendingOrgOverride {
 	bool prev;
@@ -65,11 +68,16 @@ struct ScopedPendingOrgOverride {
 
 struct ScopedLineOrgOverride {
 	bool prev;
-	explicit ScopedLineOrgOverride(bool value) : prev(current_line_org_override) {
+	bool prev_used;
+	explicit ScopedLineOrgOverride(bool value)
+		: prev(current_line_org_override),
+		  prev_used(current_line_org_override_used) {
 		current_line_org_override = value;
+		current_line_org_override_used = false;
 	}
 	~ScopedLineOrgOverride() {
 		current_line_org_override = prev;
+		current_line_org_override_used = prev_used;
 	}
 };
 
@@ -80,6 +88,21 @@ struct ScopedMacroOrgOverride {
 	}
 	~ScopedMacroOrgOverride() {
 		current_macro_override = prev;
+	}
+};
+
+struct ScopedFileOrgOverride {
+	bool prev_override;
+	unsigned int prev_epoch;
+	ScopedFileOrgOverride()
+		: prev_override(current_org_override),
+		  prev_epoch(current_org_epoch) {}
+	~ScopedFileOrgOverride() {
+		if (current_org_epoch == prev_epoch) {
+			current_org_override = prev_override;
+		} else {
+			current_org_override = false;
+		}
 	}
 };
 

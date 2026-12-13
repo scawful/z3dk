@@ -35,7 +35,8 @@ static bool in_sub_struct = false;
 static bool static_struct = false;
 static bool in_spcblock = false;
 static bool current_write_is_code = false;
-static bool current_org_override = false;
+bool current_org_override = false;
+unsigned int current_org_epoch = 0;
 static bool current_pushpc_override = false;
 
 struct ScopedWriteKind {
@@ -94,6 +95,7 @@ inline void verifysnespos()
 		realstartpos=0x008000;
 		snespos_valid = true;
 		current_org_override = false;
+		++current_org_epoch;
 		if (pass == 2) break_write_region();
 	}
 }
@@ -624,6 +626,7 @@ struct pushable {
 	int freeid;
 	int freest;
 	bool prev_org_override;
+	unsigned int prev_org_epoch;
 	bool prev_pushpc_override;
 	int arch1;
 	int arch2;
@@ -753,9 +756,11 @@ void initstuff()
 	reset_write_regions();
 	current_write_is_code = false;
 	current_org_override = false;
+	current_org_epoch = 0;
 	current_pushpc_override = false;
 	pending_org_override = false;
 	current_line_org_override = false;
+	current_line_org_override_used = false;
 	current_macro_override = false;
 
 	push_warnings(false);
@@ -983,9 +988,11 @@ static void push_pc()
 	pushpc[pushpcnum].freeid=freespaceid;
 	pushpc[pushpcnum].freest=freespacestart;
 	pushpc[pushpcnum].prev_org_override=current_org_override;
+	pushpc[pushpcnum].prev_org_epoch=current_org_epoch;
 	pushpc[pushpcnum].prev_pushpc_override=current_pushpc_override;
 	pushpcnum++;
 	current_org_override = false;
+	++current_org_epoch;
 }
 
 static void pop_pc()
@@ -999,6 +1006,7 @@ static void pop_pc()
 	freespaceid=pushpc[pushpcnum].freeid;
 	freespacestart=pushpc[pushpcnum].freest;
 	current_org_override=pushpc[pushpcnum].prev_org_override;
+	current_org_epoch=pushpc[pushpcnum].prev_org_epoch;
 	current_pushpc_override=pushpc[pushpcnum].prev_pushpc_override;
 	if (pass == 2) break_write_region();
 }
@@ -1768,6 +1776,8 @@ void assembleblock(const char * block, int& single_line_for_tracker)
 		realstartpos=(int)num;
 		snespos_valid = true;
 		current_org_override = current_line_org_override;
+		++current_org_epoch;
+		if (current_line_org_override) current_line_org_override_used = true;
 		if (pass == 2) break_write_region();
 	}
 #define ret_error(errid) { asar_throw_error(0, error_type_block, errid); return; }
@@ -2179,6 +2189,7 @@ void assembleblock(const char * block, int& single_line_for_tracker)
 		if(!this_fs_settings.write_rats) this_fs_settings.flag_cleaned = true;
 		freespaceend();
 		current_org_override = false;
+		++current_org_epoch;
 		freespaceid = freespaceidnext++;
 		freespace_data& thisfs = freespaces[freespaceid];
 
@@ -2312,6 +2323,7 @@ void assembleblock(const char * block, int& single_line_for_tracker)
 		pushpc[pushpcnum].freeid=freespaceid;
 		pushpc[pushpcnum].freest=freespacestart;
 		pushpc[pushpcnum].prev_org_override=current_org_override;
+		pushpc[pushpcnum].prev_org_epoch=current_org_epoch;
 		pushpc[pushpcnum].prev_pushpc_override=current_pushpc_override;
 		pushpcnum++;
 		snespos=(int)0xFFFFFFFF;
@@ -2320,7 +2332,9 @@ void assembleblock(const char * block, int& single_line_for_tracker)
 		realstartpos= (int)0xFFFFFFFF;
 		snespos_valid = false;
 		current_org_override = false;
+		++current_org_epoch;
 		current_pushpc_override = current_pushpc_override || current_line_org_override;
+		if (current_line_org_override) current_line_org_override_used = true;
 		if (pass == 2) break_write_region();
 	}
 	else if (is0("pullpc"))
@@ -2337,6 +2351,7 @@ void assembleblock(const char * block, int& single_line_for_tracker)
 		freespacestart=pushpc[pushpcnum].freest;
 		snespos_valid = pushpc[pushpcnum].snespos_valid;
 		current_org_override = pushpc[pushpcnum].prev_org_override;
+		current_org_epoch = pushpc[pushpcnum].prev_org_epoch;
 		current_pushpc_override = pushpc[pushpcnum].prev_pushpc_override;
 		if (pass == 2) break_write_region();
 	}

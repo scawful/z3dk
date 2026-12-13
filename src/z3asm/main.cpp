@@ -664,7 +664,10 @@ void reseteverything()
 	in_macro_def = 0;
 	pending_org_override = false;
 	current_line_org_override = false;
+	current_line_org_override_used = false;
 	current_macro_override = false;
+	current_org_override = false;
+	current_org_epoch = 0;
 
 #if !defined(ASAR_SHARED) && !defined(ASAR_STATIC)
 		free(const_cast<unsigned char*>(romdata_r));

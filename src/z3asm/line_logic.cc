@@ -12,6 +12,7 @@ int in_hook_def=0;
 
 bool pending_org_override = false;
 bool current_line_org_override = false;
+bool current_line_org_override_used = false;
 bool current_macro_override = false;
 
 bool do_line_logic(const char* line, const char* filename, int lineno, unsigned char line_meta)
@@ -74,6 +75,10 @@ bool do_line_logic(const char* line, const char* filename, int lineno, unsigned 
 					if (in_macro_def == 0) endmacro(true);
 					else tomacro(current_line, line_meta);
 				}
+				if (in_macro_def == 0 && (line_meta & kLineMetaOrgOverride) != 0)
+				{
+					asar_throw_warning(2, warning_id_unused_org_override);
+				}
 			}
 		}
 		        else if (stribegin(trimmed_line, "hook ") && numif==numtrue)
@@ -82,6 +87,10 @@ bool do_line_logic(const char* line, const char* filename, int lineno, unsigned 
 		            hook_defs.append(trimmed_line);
 		            if (in_hook_def == 1)
 		            {
+		                if (((line_meta & kLineMetaOrgOverride) != 0) || pending_org_override)
+		                {
+		                    asar_throw_warning(2, warning_id_unused_org_override);
+		                }
 		                pending_org_override = false;
 		            }
 		            if (!pass)
@@ -176,15 +185,24 @@ bool do_line_logic(const char* line, const char* filename, int lineno, unsigned 
 				}
 				else
 				{
-					pending_org_override = false;
+					if (pending_org_override)
+					{
+						asar_throw_warning(2, warning_id_unused_org_override);
+						pending_org_override = false;
+					}
 				}
 			}
 			else
 			{
 				bool line_has_override = ((line_meta & kLineMetaOrgOverride) != 0) || pending_org_override;
 				pending_org_override = false;
+				bool was_active = (numif == numtrue);
 				ScopedLineOrgOverride line_override_scope(line_has_override);
 				assembleline(filename, lineno, current_line, single_line_for_tracker);
+				if (line_has_override && (was_active || numif == numtrue) && !current_line_org_override_used)
+				{
+					asar_throw_warning(2, warning_id_unused_org_override);
+				}
 			}
 		}
 	}

@@ -619,7 +619,7 @@ LintResult RunLint(const AssembleResult& result, const LintOptions& options) {
         r.cmp_end = r.cmp_start + static_cast<uint32_t>(region.num_bytes);
         r.snes_start = region.snes_offset;
         r.snes_end = region.snes_offset + static_cast<uint32_t>(region.num_bytes);
-        r.order = idx;
+        r.order = org_ranges.size();
         r.filename = region.filename;
         r.line = region.line;
         r.macro_body_filename = region.macro_body_filename;
@@ -641,7 +641,7 @@ LintResult RunLint(const AssembleResult& result, const LintOptions& options) {
         r.cmp_end = r.cmp_start + static_cast<uint32_t>(block.num_bytes);
         r.snes_start = r.cmp_start;
         r.snes_end = r.cmp_end;
-        r.order = idx;
+        r.order = org_ranges.size();
         org_ranges.push_back(std::move(r));
       }
     }
@@ -694,19 +694,58 @@ LintResult RunLint(const AssembleResult& result, const LintOptions& options) {
         return loc;
       };
 
+      struct CollisionHit {
+        size_t later_idx;
+        size_t earlier_idx;
+      };
+      std::vector<CollisionHit> hits;
       for (size_t later_idx = 0; later_idx < org_ranges.size(); ++later_idx) {
         size_t earlier_idx = first_earlier_for_later[later_idx];
-        if (earlier_idx == kNone) {
-          continue;
+        if (earlier_idx != kNone) {
+          hits.push_back({later_idx, earlier_idx});
         }
+      }
+      std::sort(hits.begin(), hits.end(),
+                [&org_ranges](const CollisionHit& a, const CollisionHit& b) {
+                  return org_ranges[a.later_idx].order <
+                         org_ranges[b.later_idx].order;
+                });
+
+      for (size_t h = 0; h < hits.size();) {
+        const size_t earlier_idx = hits[h].earlier_idx;
+        const size_t first_later_idx = hits[h].later_idx;
+        size_t end_h = h + 1;
+        while (end_h < hits.size() &&
+               hits[end_h].earlier_idx == earlier_idx) {
+          const OrgRange& prev = org_ranges[hits[end_h - 1].later_idx];
+          const OrgRange& curr = org_ranges[hits[end_h].later_idx];
+          const bool same_file =
+              !prev.filename.empty() && prev.filename == curr.filename;
+          const bool consecutive_order = (prev.order + 1 == curr.order);
+          const bool contiguous_bytes =
+              prev.cmp_end == curr.cmp_start &&
+              (prev.snes_start & 0xFF0000) == (curr.snes_start & 0xFF0000) &&
+              prev.snes_end == curr.snes_start;
+          const bool macro_boundary =
+              !prev.macro_body_filename.empty() ||
+              !curr.macro_body_filename.empty();
+          if (!same_file || !consecutive_order || !contiguous_bytes ||
+              !macro_boundary) {
+            break;
+          }
+          ++end_h;
+        }
+
+        const size_t folded_count = end_h - h;
         const OrgRange& earlier = org_ranges[earlier_idx];
-        const OrgRange& later = org_ranges[later_idx];
+        const OrgRange& first_later = org_ranges[first_later_idx];
+        const OrgRange& last_later = org_ranges[hits[end_h - 1].later_idx];
 
         char buffer[96];
         std::snprintf(buffer, sizeof(buffer),
                       "ORG collision: overlap between $%06X-$%06X and $%06X-$%06X",
                       earlier.snes_start, earlier.snes_end - 1,
-                      later.snes_start, later.snes_end - 1);
+                      first_later.snes_start, last_later.snes_end - 1);
         std::string message(buffer);
         std::string notes;
         if (!earlier.filename.empty()) {
@@ -716,29 +755,40 @@ LintResult RunLint(const AssembleResult& result, const LintOptions& options) {
                      format_loc(earlier.macro_body_filename, earlier.macro_body_line);
           }
         }
-        if (!later.macro_body_filename.empty()) {
+        if (!first_later.macro_body_filename.empty()) {
           if (!notes.empty()) {
             notes += "; ";
           }
           notes += "expanded from macro body " +
-                   format_loc(later.macro_body_filename, later.macro_body_line);
+                   format_loc(first_later.macro_body_filename,
+                              first_later.macro_body_line);
+        }
+        if (folded_count > 1) {
+          if (!notes.empty()) {
+            notes += "; ";
+          }
+          notes += "first call " +
+                   format_loc(first_later.filename, first_later.line) + ", +" +
+                   std::to_string(folded_count - 1) + " more through " +
+                   format_loc(last_later.filename, last_later.line);
         }
         if (!notes.empty()) {
           message += " (" + notes + ")";
         }
 
-        if (!later.filename.empty()) {
+        if (!first_later.filename.empty()) {
           Diagnostic diag;
           diag.severity = DiagnosticSeverity::kError;
           diag.message = std::move(message);
-          diag.filename = later.filename;
-          diag.line = later.line;
+          diag.filename = first_later.filename;
+          diag.line = first_later.line;
           diag.column = 1;
           out.diagnostics.push_back(std::move(diag));
         } else {
           AddDiagnostic(&out, DiagnosticSeverity::kError, message,
-                        later.snes_start, sources);
+                        first_later.snes_start, sources);
         }
+        h = end_h;
       }
     }
   }

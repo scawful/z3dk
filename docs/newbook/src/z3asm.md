@@ -50,14 +50,20 @@ suppressed; marking an earlier write does not silence a later unmarked write.
 
 Supported placements (inline on the directive line, or in the comment block
 immediately above it with no intervening blank or code line):
-- `org <addr> ; @org-override` — applies until the next `org`, `pushpc`, `pullpc`, or `freespace`/`freecode`/`freedata`/`segment`.
+- `org <addr> ; @org-override` — applies until the next `org`, `pushpc`, `pullpc`, `freespace`/`freecode`/`freedata`/`segment`, or `incsrc` return.
 - `pushpc ; @org-override` — applies to all writes inside that `pushpc`..`pullpc` block.
 - `macro Name(...) ; @org-override` — applies to all expansions of that macro.
 - `%Name(...) ; @org-override` — applies to that macro invocation only.
 
+Placing `; @org-override` on an unsupported line (such as `db`, `incsrc`, `if`,
+or followed by a blank line or EOF) has no effect and emits
+`Wunused_org_override` (`asar-wunused-org-override`).
+
 When a collision involves a macro expansion, `org-collision` reports the macro
 call-site `file:line` as the diagnostic location and includes the macro body
-`file:line` as a note in the diagnostic message.
+`file:line` as a note in the diagnostic message. Consecutive contiguous
+macro-split writes from the same file colliding with the same earlier region
+are folded into one diagnostic noting `first call file:line, +N more through file:line`.
 
 See also:
 - **Differences vs Asar** (`z3asm-differences.md`)

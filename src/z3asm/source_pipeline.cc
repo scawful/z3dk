@@ -87,6 +87,7 @@ void assemblefile(const char * filename)
 	callstack_push cs_push(callstack_entry_type::FILE, absolutepath);
 	ScopedPendingOrgOverride pending_override_scope;
 	ScopedLineOrgOverride line_override_scope(false);
+	ScopedFileOrgOverride file_override_scope;
 
 	sourcefile file;
 	file.contents = nullptr;
@@ -218,6 +219,11 @@ void assemblefile(const char * filename)
 		// if a loop ended on this line, should it run again?
 		if (was_loop_end && whilestatus[numif].cond)
 			i = whilestatus[numif].startline - 1;
+	}
+	if (pending_org_override)
+	{
+		asar_throw_warning(2, warning_id_unused_org_override);
+		pending_org_override = false;
 	}
 	while (in_macro_def > 0)
 	{

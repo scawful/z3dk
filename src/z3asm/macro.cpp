@@ -165,6 +165,9 @@ void callmacro(const char * data)
 	};
 	ScopedMacroWriteRegionBreak macro_region_break(macrorecursion == 0);
 	bool effective_macro_override = current_macro_override || thismacro->org_override || current_line_org_override;
+	if (current_line_org_override) {
+		current_line_org_override_used = true;
+	}
 	ScopedPendingOrgOverride pending_override_scope;
 	ScopedLineOrgOverride line_override_scope(false);
 	ScopedMacroOrgOverride macro_override_scope(effective_macro_override);
@@ -218,6 +221,11 @@ void callmacro(const char * data)
 				// RPG Hacker: -1 to compensate for the i++, and another -1
 				// because ->lines doesn't include the macro header.
 				i = whilestatus[numif].startline - thismacro->startline - 2;
+		}
+		if (pending_org_override)
+		{
+			asar_throw_warning(2, warning_id_unused_org_override);
+			pending_org_override = false;
 		}
 	}
 

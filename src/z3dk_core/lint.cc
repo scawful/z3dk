@@ -1003,11 +1003,14 @@ LintResult RunLint(const AssembleResult& result, const LintOptions& options) {
     int x_width = 1;
     bool m_known = true;
     bool x_known = true;
+    bool m_explicit = false;
+    bool x_explicit = false;
     std::vector<PushEntry> stack;
     int phb_pushes = 0;
     int phk_pushes = 0;
     int plb_pulls = 0;
     std::vector<std::pair<int, int>> saved_mx;
+    std::vector<std::pair<bool, bool>> saved_mx_explicit;
   };
 
   struct CallEdge {
@@ -1041,14 +1044,17 @@ LintResult RunLint(const AssembleResult& result, const LintOptions& options) {
       if (contract->expected_m.has_value()) {
         init.m_width = (*contract->expected_m == 16) ? 2 : 1;
         init.m_known = true;
+        init.m_explicit = true;
       }
       if (contract->expected_x.has_value()) {
         init.x_width = (*contract->expected_x == 16) ? 2 : 1;
         init.x_known = true;
+        init.x_explicit = true;
       }
     }
 
-    using VisitKey = std::tuple<int, int, int, bool, bool, size_t, int>;
+    using VisitKey =
+        std::tuple<int, int, int, bool, bool, bool, bool, size_t, int>;
     std::set<VisitKey> visited;
     std::deque<std::pair<uint32_t, CfgState>> worklist;
     worklist.emplace_back(routine_start, std::move(init));
@@ -1078,17 +1084,20 @@ LintResult RunLint(const AssembleResult& result, const LintOptions& options) {
           if (override.m_width > 0) {
             state.m_width = override.m_width;
             state.m_known = true;
+            state.m_explicit = true;
           }
           if (override.x_width > 0) {
             state.x_width = override.x_width;
             state.x_known = true;
+            state.x_explicit = true;
           }
         }
       }
 
       int bank_net = state.phb_pushes + state.phk_pushes - state.plb_pulls;
       VisitKey vkey{pc, state.m_width, state.x_width, state.m_known,
-                    state.x_known, state.stack.size(), bank_net};
+                    state.x_known, state.m_explicit, state.x_explicit,
+                    state.stack.size(), bank_net};
       if (!visited.insert(vkey).second) {
         continue;
       }
@@ -1113,16 +1122,18 @@ LintResult RunLint(const AssembleResult& result, const LintOptions& options) {
                            snes);
         }
         int actual_size = emitted_inst_size(snes, blk_end_snes);
-        if (options.check_immediate_width_mismatch && state.m_known &&
-            (actual_size == 2 || actual_size == 3) &&
-            actual_size != (1 + state.m_width)) {
-          char buf[160];
-          std::snprintf(
-              buf, sizeof(buf),
-              "Immediate width mismatch at $%06X: %s immediate assembled as "
-              "%d-bit while M is %d-bit",
-              snes, info.mnemonic, (actual_size - 1) * 8, state.m_width * 8);
-          emit_unique_diag(DiagnosticSeverity::kError, buf, snes);
+        if ((actual_size == 2 || actual_size == 3) &&
+            actual_size != (1 + m_width)) {
+          if (options.check_immediate_width_mismatch && state.m_known &&
+              state.m_explicit) {
+            char buf[160];
+            std::snprintf(
+                buf, sizeof(buf),
+                "Immediate width mismatch at $%06X: %s immediate assembled as "
+                "%d-bit while M is %d-bit",
+                snes, info.mnemonic, (actual_size - 1) * 8, state.m_width * 8);
+            emit_unique_diag(DiagnosticSeverity::kError, buf, snes);
+          }
           step_size = actual_size;
         }
       }
@@ -1133,16 +1144,18 @@ LintResult RunLint(const AssembleResult& result, const LintOptions& options) {
                            snes);
         }
         int actual_size = emitted_inst_size(snes, blk_end_snes);
-        if (options.check_immediate_width_mismatch && state.x_known &&
-            (actual_size == 2 || actual_size == 3) &&
-            actual_size != (1 + state.x_width)) {
-          char buf[160];
-          std::snprintf(
-              buf, sizeof(buf),
-              "Immediate width mismatch at $%06X: %s immediate assembled as "
-              "%d-bit while X is %d-bit",
-              snes, info.mnemonic, (actual_size - 1) * 8, state.x_width * 8);
-          emit_unique_diag(DiagnosticSeverity::kError, buf, snes);
+        if ((actual_size == 2 || actual_size == 3) &&
+            actual_size != (1 + x_width)) {
+          if (options.check_immediate_width_mismatch && state.x_known &&
+              state.x_explicit) {
+            char buf[160];
+            std::snprintf(
+                buf, sizeof(buf),
+                "Immediate width mismatch at $%06X: %s immediate assembled as "
+                "%d-bit while X is %d-bit",
+                snes, info.mnemonic, (actual_size - 1) * 8, state.x_width * 8);
+            emit_unique_diag(DiagnosticSeverity::kError, buf, snes);
+          }
           step_size = actual_size;
         }
       }
@@ -1250,46 +1263,66 @@ LintResult RunLint(const AssembleResult& result, const LintOptions& options) {
         if (mask & 0x20) {
           state.m_width = 2;
           state.m_known = true;
+          state.m_explicit = true;
         }
         if (mask & 0x10) {
           state.x_width = 2;
           state.x_known = true;
+          state.x_explicit = true;
         }
       } else if (opcode == 0xE2 && operand_size == 1) {  // SEP
         uint8_t mask = result.rom_data[pc + 1];
         if (mask & 0x20) {
           state.m_width = 1;
           state.m_known = true;
+          state.m_explicit = true;
         }
         if (mask & 0x10) {
           state.x_width = 1;
           state.x_known = true;
+          state.x_explicit = true;
         }
+      } else if (opcode == 0x08 && options.warn_stack_balance) {  // PHP
+        state.saved_mx_explicit.emplace_back(state.m_explicit,
+                                             state.x_explicit);
       } else if (opcode == 0x28) {  // PLP
         if (!state.saved_mx.empty()) {
           auto saved = state.saved_mx.back();
           state.saved_mx.pop_back();
+          std::pair<bool, bool> saved_exp{false, false};
+          if (!state.saved_mx_explicit.empty()) {
+            saved_exp = state.saved_mx_explicit.back();
+            state.saved_mx_explicit.pop_back();
+          }
           if (saved.first > 0) {
             state.m_width = saved.first;
             state.m_known = true;
+            state.m_explicit = saved_exp.first;
           } else {
             state.m_known = false;
+            state.m_explicit = false;
           }
           if (saved.second > 0) {
             state.x_width = saved.second;
             state.x_known = true;
+            state.x_explicit = saved_exp.second;
           } else {
             state.x_known = false;
+            state.x_explicit = false;
           }
         } else {
           state.m_known = false;
           state.x_known = false;
+          state.m_explicit = false;
+          state.x_explicit = false;
         }
       } else if (opcode == 0xFB) {  // XCE
         state.m_width = 1;
         state.x_width = 1;
         state.m_known = true;
         state.x_known = true;
+        state.m_explicit = true;
+        state.x_explicit = true;
       }
 
       // Return instructions: check stack, PHB/PLB, hook return kind, and expected_exit_m/x

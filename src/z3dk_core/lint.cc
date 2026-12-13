@@ -523,25 +523,11 @@ LintResult RunLint(const AssembleResult& result, const LintOptions& options) {
   bool check_org_collision = IsOrgCollisionEnabled(options);
   bool check_hooks = options.warn_unauthorized_hook;
   bool check_bank_capacity = options.warn_bank_full_percent > 0;
-  if (check_org_collision || check_hooks || check_bank_capacity) {
-    struct Range {
-      uint32_t start = 0;
-      uint32_t end = 0;
-    };
-    std::vector<Range> ranges;
-    if (check_org_collision) {
-      ranges.reserve(result.written_blocks.size());
-    }
+  if (check_hooks || check_bank_capacity) {
     std::unordered_map<uint8_t, size_t> bank_usage;
     for (const auto& block : result.written_blocks) {
       if (block.num_bytes <= 0) {
         continue;
-      }
-      Range range;
-      range.start = static_cast<uint32_t>(block.snes_offset);
-      range.end = static_cast<uint32_t>(block.snes_offset + block.num_bytes);
-      if (check_org_collision) {
-        ranges.push_back(range);
       }
       if (check_bank_capacity) {
         uint8_t bank = (block.snes_offset >> 16) & 0xFF;
@@ -555,7 +541,7 @@ LintResult RunLint(const AssembleResult& result, const LintOptions& options) {
         // Let's check against known_hooks.
         bool is_known = false;
         // Address is SNES
-        uint32_t addr = range.start;
+        uint32_t addr = static_cast<uint32_t>(block.snes_offset);
         // Basic check for freespace (e.g. $F00000+ or ends of banks $7000-$7FFF in LoROM)
         bool is_freespace = (addr >= 0xF00000) || ((addr & 0xFFFF) >= 0x8000 && (addr & 0x7FFF) >= 0x7000);
         
@@ -582,26 +568,104 @@ LintResult RunLint(const AssembleResult& result, const LintOptions& options) {
         }
       }
     }
+  }
 
-    if (check_org_collision) {
-      std::sort(ranges.begin(), ranges.end(),
-                [](const Range& a, const Range& b) {
-                  if (a.start != b.start) {
-                    return a.start < b.start;
-                  }
-                  return a.end < b.end;
-                });
-      for (size_t i = 1; i < ranges.size(); ++i) {
-        const auto& prev = ranges[i - 1];
-        const auto& curr = ranges[i];
-        if (curr.start < prev.end) {
-          std::string message = "ORG collision: overlap between $";
-          char buffer[64];
-          std::snprintf(buffer, sizeof(buffer), "%06X-$%06X and $%06X-$%06X",
-                        prev.start, prev.end - 1, curr.start, curr.end - 1);
-          message += buffer;
-          AddDiagnostic(&out, DiagnosticSeverity::kError, message, curr.start,
-                        sources);
+  if (check_org_collision) {
+    struct OrgRange {
+      uint32_t cmp_start = 0;
+      uint32_t cmp_end = 0;
+      uint32_t snes_start = 0;
+      uint32_t snes_end = 0;
+      size_t order = 0;
+      std::string filename;
+      int line = 0;
+    };
+    std::vector<OrgRange> org_ranges;
+    if (!result.write_regions.empty()) {
+      org_ranges.reserve(result.write_regions.size());
+      for (size_t idx = 0; idx < result.write_regions.size(); ++idx) {
+        const auto& region = result.write_regions[idx];
+        if (region.num_bytes <= 0 || region.pc_offset < 0) {
+          continue;
+        }
+        OrgRange r;
+        r.cmp_start = static_cast<uint32_t>(region.pc_offset);
+        r.cmp_end = r.cmp_start + static_cast<uint32_t>(region.num_bytes);
+        r.snes_start = region.snes_offset;
+        r.snes_end = region.snes_offset + static_cast<uint32_t>(region.num_bytes);
+        r.order = idx;
+        r.filename = region.filename;
+        r.line = region.line;
+        org_ranges.push_back(std::move(r));
+      }
+    } else {
+      // Fallback for synthetic AssembleResult callers that only populate
+      // written_blocks (where pc_offset may be left at 0).
+      org_ranges.reserve(result.written_blocks.size());
+      for (size_t idx = 0; idx < result.written_blocks.size(); ++idx) {
+        const auto& block = result.written_blocks[idx];
+        if (block.num_bytes <= 0) {
+          continue;
+        }
+        OrgRange r;
+        r.cmp_start = static_cast<uint32_t>(block.snes_offset);
+        r.cmp_end = r.cmp_start + static_cast<uint32_t>(block.num_bytes);
+        r.snes_start = r.cmp_start;
+        r.snes_end = r.cmp_end;
+        r.order = idx;
+        org_ranges.push_back(std::move(r));
+      }
+    }
+
+    std::sort(org_ranges.begin(), org_ranges.end(),
+              [](const OrgRange& a, const OrgRange& b) {
+                if (a.cmp_start != b.cmp_start) {
+                  return a.cmp_start < b.cmp_start;
+                }
+                if (a.cmp_end != b.cmp_end) {
+                  return a.cmp_end < b.cmp_end;
+                }
+                return a.order < b.order;
+              });
+
+    if (org_ranges.size() >= 2) {
+      size_t active_idx = 0;
+      for (size_t i = 1; i < org_ranges.size(); ++i) {
+        const auto& active = org_ranges[active_idx];
+        const auto& curr = org_ranges[i];
+        if (curr.cmp_start < active.cmp_end) {
+          const OrgRange& earlier = (active.order <= curr.order) ? active : curr;
+          const OrgRange& later = (active.order <= curr.order) ? curr : active;
+
+          char buffer[96];
+          std::snprintf(buffer, sizeof(buffer),
+                        "ORG collision: overlap between $%06X-$%06X and $%06X-$%06X",
+                        earlier.snes_start, earlier.snes_end - 1,
+                        later.snes_start, later.snes_end - 1);
+          std::string message(buffer);
+          if (!earlier.filename.empty()) {
+            message += " (first written at " + earlier.filename;
+            if (earlier.line > 0) {
+              message += ":" + std::to_string(earlier.line);
+            }
+            message += ")";
+          }
+
+          if (!later.filename.empty()) {
+            Diagnostic diag;
+            diag.severity = DiagnosticSeverity::kError;
+            diag.message = std::move(message);
+            diag.filename = later.filename;
+            diag.line = later.line;
+            diag.column = 1;
+            out.diagnostics.push_back(std::move(diag));
+          } else {
+            AddDiagnostic(&out, DiagnosticSeverity::kError, message,
+                          later.snes_start, sources);
+          }
+        }
+        if (curr.cmp_end > active.cmp_end) {
+          active_idx = i;
         }
       }
     }

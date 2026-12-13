@@ -78,6 +78,14 @@ struct z3dk_rom_span {
 	int kind;
 };
 
+struct z3dk_write_region {
+	int pcoffset;
+	int snesoffset;
+	int numbytes;
+	const char * filename;
+	int line;
+};
+
 struct patchparams {
 	// The size of this struct. Set to (int)sizeof(patchparams).
 	int structsize;
@@ -224,6 +232,11 @@ const struct writtenblockdata * asar_getwrittenblocks(int * count);
  * recorded during pass 2.
  */
 const struct z3dk_rom_span * z3dk_getromspans(int * count);
+
+/* Get the pre-coalesced list of contiguous ROM write regions recorded
+ * during pass 2, with source file and 1-based line provenance.
+ */
+const struct z3dk_write_region * z3dk_getwriteregions(int * count);
 
 /* Get the mapper currently used by Asar.
  */

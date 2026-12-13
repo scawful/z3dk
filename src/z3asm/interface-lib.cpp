@@ -700,6 +700,13 @@ EXPORT const struct z3dk_rom_span * z3dk_getromspans(int * count)
 	return spans;
 }
 
+EXPORT const struct z3dk_write_region * z3dk_getwriteregions(int * count)
+{
+	const autoarray<z3dk_write_region>& regions = get_write_regions();
+	*count = regions.count;
+	return regions;
+}
+
 /* $EXPORT$
  * Get the mapper currently used by Asar.
  */

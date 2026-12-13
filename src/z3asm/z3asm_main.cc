@@ -711,6 +711,11 @@ void RelativizeSourcePaths(z3dk::AssembleResult* result) {
       file.path = RelativeIfInsideCwd(file.path);
     }
   }
+  for (auto& region : result->write_regions) {
+    if (!region.filename.empty() && fs::path(region.filename).is_absolute()) {
+      region.filename = RelativeIfInsideCwd(region.filename);
+    }
+  }
   if (result->wla_symbols.empty()) {
     return;
   }
@@ -1157,6 +1162,10 @@ int main(int argc, const char* argv[]) {
           lint_options.warn_branch_outside_bank =
               options.lint_warn_branch_outside_bank;
           lint_options.warn_org_collision = options.lint_warn_org_collision;
+          if (options.lint_warn_org_collision &&
+              config.warn_org_collision.has_value()) {
+            lint_options.warn_org_collision = *config.warn_org_collision;
+          }
           if (config.warn_unused_symbols.has_value()) {
             lint_options.warn_unused_symbols = *config.warn_unused_symbols;
           }

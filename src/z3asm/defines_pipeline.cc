@@ -14,7 +14,7 @@ bool validatedefinename(const char * name)
 	return true;
 }
 
-void resolvedefines(string& out, const char * start)
+static void resolvedefines_impl(string& out, const char * start)
 {
 	recurseblock rec;
 	const char * here=start;
@@ -74,7 +74,7 @@ void resolvedefines(string& out, const char * start)
 					unprocessedname+=*here++;
 				}
 				here++;
-				resolvedefines(defname, unprocessedname);
+				resolvedefines_impl(defname, unprocessedname);
 				if (!validatedefinename(defname)) asar_throw_error(0, error_type_line, error_id_invalid_define_name);
 			}
 			else
@@ -149,14 +149,14 @@ void resolvedefines(string& out, const char * start)
 					case expand:
 					{
 						string newval;
-						resolvedefines(newval, val);
+						resolvedefines_impl(newval, val);
 						defines.create(defname) = newval;
 						break;
 					}
 					case domath:
 					{
 						string newval;
-						resolvedefines(newval, val);
+						resolvedefines_impl(newval, val);
 						double num= getnumdouble(newval);
 						if (foundlabel && !foundlabel_static) asar_throw_error(0, error_type_line, error_id_define_label_math);
 						defines.create(defname) = ftostr(num);
@@ -178,12 +178,26 @@ void resolvedefines(string& out, const char * start)
 					if (!defines.exists(defname)) asar_throw_error(0, error_type_line, error_id_define_not_found, defname.data());
 					else {
 						string thisone = defines.find(defname);
-						resolvedefines(out, thisone);
+						resolvedefines_impl(out, thisone);
 					}
 				}
 			}
 		}
 		else out+=*here++;
 	}
-	if (!confirmquotes(out)) { asar_throw_error(0, error_type_null, error_id_mismatched_quotes); out = ""; }
+}
+
+void resolvedefines(string& out, const char * start)
+{
+	if (!strchr(start, '!'))
+	{
+		out += start;
+		return;
+	}
+	resolvedefines_impl(out, start);
+	if (!confirmquotes(out))
+	{
+		asar_throw_error(0, error_type_null, error_id_mismatched_quotes);
+		out = "";
+	}
 }

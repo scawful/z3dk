@@ -4,7 +4,7 @@ Z3ASM aims to be source-compatible with Asar while adding tooling features.
 To keep code portable across Asar 1.x and 2.0:
 
 ## Safe patterns
-- **Comment-only tags:** `; @hook`, `; @watch`, `; @assert`, `; @abi`.
+- **Comment-only tags:** `; @hook`, `; @watch`, `; @assert`, `; @abi`, `; @org-override`.
 - **Macros that expand to Asar:** `%OOS_Hook` -> `org` + comment.
 - **Standard Asar syntax** for all functional code paths.
 

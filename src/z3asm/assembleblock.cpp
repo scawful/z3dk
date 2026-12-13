@@ -35,6 +35,9 @@ static bool in_sub_struct = false;
 static bool static_struct = false;
 static bool in_spcblock = false;
 static bool current_write_is_code = false;
+bool current_org_override = false;
+unsigned int current_org_epoch = 0;
+static bool current_pushpc_override = false;
 
 struct ScopedWriteKind {
 	bool prev;
@@ -91,6 +94,9 @@ inline void verifysnespos()
 		startpos=0x008000;
 		realstartpos=0x008000;
 		snespos_valid = true;
+		current_org_override = false;
+		++current_org_epoch;
+		if (pass == 2) break_write_region();
 	}
 }
 
@@ -180,6 +186,28 @@ inline void step(int num)
 	bytes+=num;
 }
 
+static void record_write_region_here(int pcoffset, int snesoffset, int numbytes)
+{
+	const char* cur_file = get_current_file_name();
+	int cur_line = get_current_line() + 1;
+	const char* call_file = nullptr;
+	int call_line = 0;
+	const char* filename = cur_file;
+	int line = cur_line;
+	const char* macro_body_file = nullptr;
+	int macro_body_line = 0;
+	if (get_outermost_macro_callsite(&call_file, &call_line))
+	{
+		filename = call_file;
+		line = call_line;
+		macro_body_file = cur_file;
+		macro_body_line = cur_line;
+	}
+	bool allow_override = current_org_override || current_pushpc_override || current_macro_override;
+	record_write_region(pcoffset, snesoffset, numbytes, filename, line,
+		macro_body_file, macro_body_line, allow_override);
+}
+
 inline void write1_65816(unsigned int num)
 {
 	verifysnespos();
@@ -193,6 +221,7 @@ inline void write1_65816(unsigned int num)
 		}
 		writeromdata_byte(pcpos, (unsigned char)num, freespaceid != 0);
 		record_rom_span(pcpos, realsnespos & 0xFFFFFF, 1, current_write_is_code);
+		record_write_region_here(pcpos, realsnespos & 0xFFFFFF, 1);
 		if (pcpos>=romlen) {
 			if(pcpos - romlen > 0) writeromdata_bytes(romlen, freespacebyte, pcpos - romlen, false);
 			romlen=pcpos+1;
@@ -596,6 +625,9 @@ struct pushable {
 	int snesstartreal;
 	int freeid;
 	int freest;
+	bool prev_org_override;
+	unsigned int prev_org_epoch;
+	bool prev_pushpc_override;
 	int arch1;
 	int arch2;
 	int arch3;
@@ -721,7 +753,15 @@ void initstuff()
 	extern AddressToLineMapping addressToLineMapping;
 	addressToLineMapping.reset();
 	reset_rom_spans();
+	reset_write_regions();
 	current_write_is_code = false;
+	current_org_override = false;
+	current_org_epoch = 0;
+	current_pushpc_override = false;
+	pending_org_override = false;
+	current_line_org_override = false;
+	current_line_org_override_used = false;
+	current_macro_override = false;
 
 	push_warnings(false);
 
@@ -947,7 +987,12 @@ static void push_pc()
 	pushpc[pushpcnum].snesstartreal=realstartpos;
 	pushpc[pushpcnum].freeid=freespaceid;
 	pushpc[pushpcnum].freest=freespacestart;
+	pushpc[pushpcnum].prev_org_override=current_org_override;
+	pushpc[pushpcnum].prev_org_epoch=current_org_epoch;
+	pushpc[pushpcnum].prev_pushpc_override=current_pushpc_override;
 	pushpcnum++;
+	current_org_override = false;
+	++current_org_epoch;
 }
 
 static void pop_pc()
@@ -960,6 +1005,10 @@ static void pop_pc()
 	realstartpos=pushpc[pushpcnum].snesstartreal;
 	freespaceid=pushpc[pushpcnum].freeid;
 	freespacestart=pushpc[pushpcnum].freest;
+	current_org_override=pushpc[pushpcnum].prev_org_override;
+	current_org_epoch=pushpc[pushpcnum].prev_org_epoch;
+	current_pushpc_override=pushpc[pushpcnum].prev_pushpc_override;
+	if (pass == 2) break_write_region();
 }
 
 
@@ -1074,6 +1123,100 @@ void handle_autoclean(string& arg, int checkbyte, int write_pos)
 		int start = ratsstart(num);
 		if(start >= num || start < 0) asar_throw_error(2, error_type_block, error_id_autoclean_label_at_freespace_end);
 	}
+}
+
+static bool skip_legacy_incbin_bound(const char*& p)
+{
+	while (is_space((unsigned char)*p)) p++;
+	if (*p == '(')
+	{
+		int depth = 0;
+		while (*p)
+		{
+			if (*p == '(') depth++;
+			else if (*p == ')')
+			{
+				depth--;
+				if (depth == 0)
+				{
+					p++;
+					return true;
+				}
+			}
+			p++;
+		}
+		return false;
+	}
+	if (!is_xdigit((unsigned char)*p)) return false;
+	while (is_xdigit((unsigned char)*p)) p++;
+	return true;
+}
+
+static bool parse_legacy_incbin_bound(const char*& p, int& out)
+{
+	while (is_space((unsigned char)*p)) p++;
+	if (*p == '(')
+	{
+		const char* expr_start = p;
+		int depth = 0;
+		while (*p)
+		{
+			if (*p == '(') depth++;
+			else if (*p == ')')
+			{
+				depth--;
+				if (depth == 0)
+				{
+					p++;
+					string expr(expr_start, (int)(p - expr_start));
+					out = (int)getnum(expr.data());
+					if (foundlabel && !foundlabel_static)
+					{
+						asar_throw_error(0, error_type_block, error_id_no_labels_here);
+					}
+					return true;
+				}
+			}
+			p++;
+		}
+		return false;
+	}
+	if (!is_xdigit((unsigned char)*p)) return false;
+	const char* hex_start = p;
+	while (is_xdigit((unsigned char)*p)) p++;
+	string hex_token(hex_start, (int)(p - hex_start));
+	char* parse_end = nullptr;
+	unsigned long val = strtoul(hex_token.data(), &parse_end, 16);
+	if (!parse_end || *parse_end != '\0' || val > 0x7FFFFFFFUL)
+	{
+		asar_throw_error(0, error_type_block, error_id_broken_incbin);
+	}
+	out = (int)val;
+	return true;
+}
+
+static bool try_parse_legacy_incbin_range(const char* range_raw, int len, int& start, int& end)
+{
+	const char* p = range_raw;
+	if (!skip_legacy_incbin_bound(p)) return false;
+	while (is_space((unsigned char)*p)) p++;
+	if (*p != '-') return false;
+	p++;
+	if (!skip_legacy_incbin_bound(p)) return false;
+	while (is_space((unsigned char)*p)) p++;
+	if (*p != '\0') return false;
+
+	const char* eval_p = range_raw;
+	int parsed_start = 0;
+	int parsed_end = 0;
+	if (!parse_legacy_incbin_bound(eval_p, parsed_start)) return false;
+	while (is_space((unsigned char)*eval_p)) eval_p++;
+	if (*eval_p != '-') return false;
+	eval_p++;
+	if (!parse_legacy_incbin_bound(eval_p, parsed_end)) return false;
+	start = parsed_start;
+	end = (parsed_end == 0) ? len : parsed_end;
+	return true;
 }
 
 // single_line_for_tracker is:
@@ -1632,6 +1775,10 @@ void assembleblock(const char * block, int& single_line_for_tracker)
 		startpos=(int)num;
 		realstartpos=(int)num;
 		snespos_valid = true;
+		current_org_override = current_line_org_override;
+		++current_org_epoch;
+		if (current_line_org_override) current_line_org_override_used = true;
+		if (pass == 2) break_write_region();
 	}
 #define ret_error(errid) { asar_throw_error(0, error_type_block, errid); return; }
 #define ret_error_params(errid, ...) { asar_throw_error(0, error_type_block, errid, __VA_ARGS__); return; }
@@ -1912,6 +2059,7 @@ void assembleblock(const char * block, int& single_line_for_tracker)
 		startpos = (int)target_addr;
 		realstartpos = (int)target_addr;
 		snespos_valid = true;
+		if (pass == 2) break_write_region();
 
 		{
 			ScopedWriteKind code_scope(true);
@@ -2040,6 +2188,8 @@ void assembleblock(const char * block, int& single_line_for_tracker)
 			asar_throw_error(0, error_type_block, error_id_invalid_freespace_request);
 		if(!this_fs_settings.write_rats) this_fs_settings.flag_cleaned = true;
 		freespaceend();
+		current_org_override = false;
+		++current_org_epoch;
 		freespaceid = freespaceidnext++;
 		freespace_data& thisfs = freespaces[freespaceid];
 
@@ -2068,6 +2218,7 @@ void assembleblock(const char * block, int& single_line_for_tracker)
 			if (thisfs.leaked && !thisfs.flag_cleaned) asar_throw_warning(2, warning_id_freespace_leaked);
 			freespaceuse += (thisfs.write_rats ? 8 : 0) + thisfs.len;
 
+			break_write_region();
 			// add a mapping for the start of the rats tag
 			if (thisfs.write_rats) {
 				add_addr_to_line(snespos-8);
@@ -2075,6 +2226,7 @@ void assembleblock(const char * block, int& single_line_for_tracker)
 				int rats_pc = snestopc(rats_snes);
 				if (rats_pc >= 0) {
 					record_rom_span(rats_pc, rats_snes, 8, false);
+					record_write_region_here(rats_pc, rats_snes, 8);
 				}
 			}
 		}
@@ -2105,7 +2257,10 @@ void assembleblock(const char * block, int& single_line_for_tracker)
 	{
 		if(in_spcblock) asar_throw_error(0, error_type_block, error_id_feature_unavaliable_in_spcblock);
 		if (!ratsmetastate) asar_throw_error(2, error_type_block, error_id_prot_not_at_freespace_start);
-		if (ratsmetastate==ratsmeta_used) step(-5);
+		if (ratsmetastate==ratsmeta_used) {
+			step(-5);
+			if (pass == 2) rewind_write_region(5);
+		}
 		int num;
 		autoptr<char**> pars=qpsplit(par, ',', &num);
 		verify_paren(pars);
@@ -2167,12 +2322,20 @@ void assembleblock(const char * block, int& single_line_for_tracker)
 		pushpc[pushpcnum].snesstartreal=realstartpos;
 		pushpc[pushpcnum].freeid=freespaceid;
 		pushpc[pushpcnum].freest=freespacestart;
+		pushpc[pushpcnum].prev_org_override=current_org_override;
+		pushpc[pushpcnum].prev_org_epoch=current_org_epoch;
+		pushpc[pushpcnum].prev_pushpc_override=current_pushpc_override;
 		pushpcnum++;
 		snespos=(int)0xFFFFFFFF;
 		startpos= (int)0xFFFFFFFF;
 		realsnespos= (int)0xFFFFFFFF;
 		realstartpos= (int)0xFFFFFFFF;
 		snespos_valid = false;
+		current_org_override = false;
+		++current_org_epoch;
+		current_pushpc_override = current_pushpc_override || current_line_org_override;
+		if (current_line_org_override) current_line_org_override_used = true;
+		if (pass == 2) break_write_region();
 	}
 	else if (is0("pullpc"))
 	{
@@ -2187,6 +2350,10 @@ void assembleblock(const char * block, int& single_line_for_tracker)
 		freespaceid=pushpc[pushpcnum].freeid;
 		freespacestart=pushpc[pushpcnum].freest;
 		snespos_valid = pushpc[pushpcnum].snespos_valid;
+		current_org_override = pushpc[pushpcnum].prev_org_override;
+		current_org_epoch = pushpc[pushpcnum].prev_org_epoch;
+		current_pushpc_override = pushpc[pushpcnum].prev_pushpc_override;
+		if (pass == 2) break_write_region();
 	}
 	else if (is0("pushbase"))
 	{
@@ -2353,7 +2520,7 @@ void assembleblock(const char * block, int& single_line_for_tracker)
 					if (foundlabel && !foundlabel_static) asar_throw_error(0, error_type_block, error_id_no_labels_here);
 				}
 			}
-			else
+			else if (!try_parse_legacy_incbin_range(range_raw, len, start, end))
 			{
 				start = (int)getnum(range_raw);
 				if (foundlabel && !foundlabel_static) asar_throw_error(0, error_type_block, error_id_no_labels_here);
@@ -2481,6 +2648,36 @@ void assembleblock(const char * block, int& single_line_for_tracker)
 			int len=end-start;
 			for (int i=0;i<len;i++) write1(padbyte[i%12]);
 			add_addr_to_line(addrToLinePos);
+		}
+	}
+	else if (is("warnpc"))
+	{
+		if (freespaceid > 0) asar_throw_error(0, error_type_block, error_id_warnpc_in_freespace);
+		if (numwords < 2) asar_throw_error(0, error_type_block, error_id_warnpc_broken_param);
+		string expr;
+		for (int i = 1; i < numwords; i++)
+		{
+			if (i > 1) expr += " ";
+			expr += word[i];
+		}
+		strip_whitespace(expr);
+		if (!expr) asar_throw_error(0, error_type_block, error_id_warnpc_broken_param);
+		verifysnespos();
+		int64_t endpos = getnum(expr.data());
+		if (pass == 2)
+		{
+			if (endpos < 0 || endpos > 0xFFFFFF)
+			{
+				asar_throw_error(2, error_type_block, error_id_snes_address_out_of_bounds, hex((unsigned int)endpos, 6).data());
+			}
+			if ((int64_t)snespos > endpos)
+			{
+				string cur_str = "$";
+				cur_str += hex((unsigned int)snespos, 6);
+				string end_str = "$";
+				end_str += hex((unsigned int)endpos, 6);
+				asar_throw_error(2, error_type_block, error_id_warnpc_failed, cur_str.data(), end_str.data());
+			}
 		}
 	}
 	else if (is1("fillbyte") || is1("fillword") || is1("filllong") || is1("filldword"))

@@ -19,7 +19,7 @@ macrodata* current_macro;
 const char* const* current_macro_args;
 int current_macro_numargs;
 
-void startmacro(const char * line_)
+void startmacro(const char * line_, bool org_override)
 {
 	thisone= nullptr;
 	if (!confirmqpar(line_)) asar_throw_error(0, error_type_block, error_id_broken_macro_declaration);
@@ -71,6 +71,7 @@ void startmacro(const char * line_)
 		thisone->numargs=0;
 	}
 	thisone->variadic = false;
+	thisone->org_override = org_override;
 	thisone->fname= duplicate_string(get_current_file_name());
 	thisone->startline=get_current_line();
 	thisone->parent_macro=current_macro;
@@ -91,10 +92,12 @@ void startmacro(const char * line_)
 	numlines=0;
 }
 
-void tomacro(const char * line)
+void tomacro(const char * line, unsigned char line_meta)
 {
 	if (!thisone) return;
-	thisone->lines[numlines++]=line;
+	thisone->lines[numlines]=line;
+	thisone->line_meta[numlines]=line_meta;
+	numlines++;
 }
 
 void endmacro(bool insert)
@@ -113,6 +116,7 @@ void endmacro(bool insert)
 void freemacro(macrodata* & macro)
 {
 	macro->lines.~autoarray();
+	macro->line_meta.~autoarray();
 	cfree(macro->fname);
 	cfree(macro->arguments_buffer);
 	cfree(macro->arguments);
@@ -149,6 +153,24 @@ void callmacro(const char * data)
 	if (numargs != thismacro->numargs && !thismacro->variadic) asar_throw_error(1, error_type_block, error_id_macro_wrong_num_params);
 	// RPG Hacker: -1, because the ... is also counted as an argument, yet we want it to be entirely optional.
 	if (numargs < thismacro->numargs - 1 && thismacro->variadic) asar_throw_error(1, error_type_block, error_id_macro_wrong_min_params);
+
+	struct ScopedMacroWriteRegionBreak {
+		bool active;
+		explicit ScopedMacroWriteRegionBreak(bool is_outermost) : active(is_outermost) {
+			if (active && pass == 2) break_write_region();
+		}
+		~ScopedMacroWriteRegionBreak() {
+			if (active && pass == 2) break_write_region();
+		}
+	};
+	ScopedMacroWriteRegionBreak macro_region_break(macrorecursion == 0);
+	bool effective_macro_override = current_macro_override || thismacro->org_override || current_line_org_override;
+	if (current_line_org_override) {
+		current_line_org_override_used = true;
+	}
+	ScopedPendingOrgOverride pending_override_scope;
+	ScopedLineOrgOverride line_override_scope(false);
+	ScopedMacroOrgOverride macro_override_scope(effective_macro_override);
 
 	macrorecursion++;
 	inmacro=true;
@@ -192,12 +214,18 @@ void callmacro(const char * data)
 
 		for (int i=0;i<thismacro->numlines;i++)
 		{
-			bool was_loop_end = do_line_logic(thismacro->lines[i], thismacro->fname, thismacro->startline+i+1);
+			unsigned char meta = (i < thismacro->line_meta.count) ? thismacro->line_meta[i] : 0;
+			bool was_loop_end = do_line_logic(thismacro->lines[i], thismacro->fname, thismacro->startline+i+1, meta);
 
 			if (was_loop_end && whilestatus[numif].cond)
 				// RPG Hacker: -1 to compensate for the i++, and another -1
 				// because ->lines doesn't include the macro header.
 				i = whilestatus[numif].startline - thismacro->startline - 2;
+		}
+		if (pending_org_override)
+		{
+			asar_throw_warning(2, warning_id_unused_org_override);
+			pending_org_override = false;
 		}
 	}
 

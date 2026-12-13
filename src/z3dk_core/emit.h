@@ -24,7 +24,34 @@ struct HookContract {
   std::optional<bool> skip_abi;
 };
 
+struct TableField {
+  std::string name;
+  std::string type;
+  int width = 0;
+  int offset = 0;
+};
+
+struct TableRecord {
+  std::string name;
+  std::string symbol;
+  std::optional<uint32_t> address;
+  std::optional<uint32_t> pc;
+  int stride = 0;
+  std::optional<int> count;
+  std::optional<uint32_t> terminator;
+  int terminator_width = 0;
+  std::vector<TableField> fields;
+  std::string note;
+  std::string filename;
+  std::string source;
+  int line = 0;
+  std::string validation_rule;
+  std::string validation_error;
+};
+
+std::string DiagnosticRuleId(const Diagnostic& diag);
 std::vector<HookContract> ExtractHookContracts(const AssembleResult& result);
+std::vector<TableRecord> ExtractTables(const AssembleResult& result);
 
 std::string DiagnosticsToJson(const AssembleResult& result);
 std::string DiagnosticsListToJson(const std::vector<Diagnostic>& diagnostics,
@@ -36,6 +63,10 @@ std::string HooksToJson(const AssembleResult& result, const std::string& rom_pat
                         const std::string& rom_sha256 = "",
                         uint64_t rom_size = 0);
 std::string AnnotationsToJson(const AssembleResult& result);
+std::string TablesToJson(const AssembleResult& result,
+                         const std::string& rom_path = "",
+                         const std::string& rom_sha256 = "",
+                         uint64_t rom_size = 0);
 std::string SourceMapToJson(const SourceMap& map);
 std::string SymbolsToMlb(const std::vector<Label>& labels);
 std::string SymbolsToJson(const AssembleResult& result);

@@ -240,6 +240,23 @@ AssembleResult Assembler::Assemble(const AssembleOptions& options) const {
     result.written_blocks.push_back(block);
   }
 
+  int region_count = 0;
+  const z3dk_write_region* regions = z3dk_getwriteregions(&region_count);
+  result.write_regions.reserve(static_cast<size_t>(std::max(0, region_count)));
+  for (int i = 0; i < region_count; ++i) {
+    WriteRegion region;
+    region.pc_offset = regions[i].pcoffset;
+    region.snes_offset = static_cast<uint32_t>(regions[i].snesoffset);
+    region.num_bytes = regions[i].numbytes;
+    region.filename = regions[i].filename ? regions[i].filename : "";
+    region.line = regions[i].line;
+    region.macro_body_filename =
+        regions[i].macro_body_filename ? regions[i].macro_body_filename : "";
+    region.macro_body_line = regions[i].macro_body_line;
+    region.allow_override = regions[i].allow_override != 0;
+    result.write_regions.push_back(std::move(region));
+  }
+
   result.mapper = static_cast<int>(asar_getmapper());
 
   result.success = ok && error_count == 0;

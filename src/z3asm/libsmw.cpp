@@ -1,5 +1,8 @@
 #include <algorithm>
+#include <deque>
 #include <map>
+#include <string>
+#include <unordered_map>
 #include "asar.h"
 #include "crc32.h"
 
@@ -36,6 +39,25 @@ bool rom_span_last_valid = false;
 std::map<int, RomSpanInternal>::iterator rom_span_last_it;
 autoarray<z3dk_rom_span> rom_spans_cache;
 bool rom_spans_dirty = true;
+
+autoarray<z3dk_write_region> write_regions_log;
+std::deque<std::string> write_region_filenames;
+std::unordered_map<std::string, const char*> write_region_filename_intern;
+bool write_region_can_extend = false;
+
+const char* intern_write_region_filename(const char* filename)
+{
+	if (!filename || !filename[0]) return "";
+	std::string key(filename);
+	auto it = write_region_filename_intern.find(key);
+	if (it != write_region_filename_intern.end()) {
+		return it->second;
+	}
+	write_region_filenames.push_back(key);
+	const char* ptr = write_region_filenames.back().c_str();
+	write_region_filename_intern.emplace(std::move(key), ptr);
+	return ptr;
+}
 
 } // namespace
 
@@ -153,6 +175,71 @@ const autoarray<z3dk_rom_span>& get_rom_spans()
 		rom_spans_dirty = false;
 	}
 	return rom_spans_cache;
+}
+
+void reset_write_regions()
+{
+	write_regions_log.reset();
+	write_region_filename_intern.clear();
+	write_region_filenames.clear();
+	write_region_can_extend = false;
+}
+
+void break_write_region()
+{
+	write_region_can_extend = false;
+}
+
+void record_write_region(int pcoffset, int snesoffset, int numbytes,
+	const char * filename, int line,
+	const char * macro_body_filename, int macro_body_line,
+	bool allow_override)
+{
+	if (pcoffset < 0 || numbytes <= 0) return;
+	const int snes_start = snesoffset & 0xFFFFFF;
+	const int allow_override_flag = allow_override ? 1 : 0;
+	if (write_region_can_extend && write_regions_log.count > 0) {
+		z3dk_write_region& last = write_regions_log[write_regions_log.count - 1];
+		if (last.pcoffset + last.numbytes == pcoffset &&
+			(last.snesoffset & 0xFF0000) == (snes_start & 0xFF0000) &&
+			last.snesoffset + last.numbytes == snes_start &&
+			last.allow_override == allow_override_flag) {
+			last.numbytes += numbytes;
+			return;
+		}
+	}
+	z3dk_write_region region;
+	region.pcoffset = pcoffset;
+	region.snesoffset = snes_start;
+	region.numbytes = numbytes;
+	region.filename = intern_write_region_filename(filename);
+	region.line = line > 0 ? line : 0;
+	region.macro_body_filename = intern_write_region_filename(macro_body_filename);
+	region.macro_body_line = (macro_body_filename && macro_body_filename[0] && macro_body_line > 0) ? macro_body_line : 0;
+	region.allow_override = allow_override_flag;
+	write_regions_log.append(region);
+	write_region_can_extend = true;
+}
+
+void rewind_write_region(int numbytes)
+{
+	if (numbytes <= 0 || write_regions_log.count <= 0) return;
+	int remaining = numbytes;
+	while (remaining > 0 && write_regions_log.count > 0) {
+		z3dk_write_region& last = write_regions_log[write_regions_log.count - 1];
+		if (last.numbytes > remaining) {
+			last.numbytes -= remaining;
+			remaining = 0;
+		} else {
+			remaining -= last.numbytes;
+			write_regions_log.reset(write_regions_log.count - 1);
+		}
+	}
+}
+
+const autoarray<z3dk_write_region>& get_write_regions()
+{
+	return write_regions_log;
 }
 
 // RPG Hacker: Uses binary search to find the insert position of our ROM write

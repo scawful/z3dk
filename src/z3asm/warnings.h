@@ -17,6 +17,7 @@
 	WRN(feature_deprecated, "DEPRECATION NOTIFICATION: Feature \"%s\" is deprecated and will be REMOVED in the future. Please update your code to conform to newer styles. Suggested work around: %s.") \
 	WRN(invalid_warning_id, "Warning '%s' (passed to %s) doesn't exist.") \
 	WRN(byte_order_mark_utf8, "UTF-8 byte order mark detected and skipped.") \
+	WRN(unused_org_override, "@org-override marker has no effect here (only valid on org, pushpc, macro definition, or macro invocation lines).") \
 // this line intentionally left blank
 
 enum asar_warning_id : int {

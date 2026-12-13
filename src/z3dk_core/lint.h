@@ -30,6 +30,7 @@ struct LintOptions {
   bool check_immediate_width_mismatch = true;
   bool check_call_return_mismatch = true;
   bool check_hook_exit_state = true;
+  bool check_table_annotations = true;
   // Peephole rules (K1-K3 from the Oracle QUEUE257 code-smell sweep).
   // unindexed-slot-table: absolute access to a per-slot table without ,X/,Y.
   bool warn_unindexed_slot_table = true;

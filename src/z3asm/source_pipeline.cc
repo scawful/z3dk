@@ -10,6 +10,7 @@ struct sourcefile
 {
 	char* data;
 	char** contents;
+	unsigned char* line_meta;
 	int numlines;
 };
 
@@ -21,8 +22,42 @@ static void clearfile(const string & key, sourcefile& filecontent)
 	(void)key;
 	cfree(filecontent.data);
 	cfree(filecontent.contents);
+	cfree(filecontent.line_meta);
 }
 #undef cfree
+
+static bool is_tag_ident_char(unsigned char c)
+{
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+		(c >= '0' && c <= '9') || c == '_' || c == '-';
+}
+
+static bool text_has_org_override(const char* text, size_t len)
+{
+	static const char kTag[] = "@org-override";
+	static const size_t kTagLen = sizeof(kTag) - 1;
+	if (!text || len < kTagLen) return false;
+	for (size_t i = 0; i + kTagLen <= len; ++i)
+	{
+		if (text[i] != '@') continue;
+		if (i > 0 && is_tag_ident_char((unsigned char)text[i - 1])) continue;
+		bool match = true;
+		for (size_t j = 1; j < kTagLen; ++j)
+		{
+			unsigned char a = (unsigned char)text[i + j];
+			if (a >= 'A' && a <= 'Z') a = (unsigned char)(a - 'A' + 'a');
+			if (a != (unsigned char)kTag[j])
+			{
+				match = false;
+				break;
+			}
+		}
+		if (!match) continue;
+		if (i + kTagLen < len && is_tag_ident_char((unsigned char)text[i + kTagLen])) continue;
+		return true;
+	}
+	return false;
+}
 
 // Returns true if a file is protected via
 // an "includeonce".
@@ -50,9 +85,13 @@ void assemblefile(const char * filename)
 	}
 
 	callstack_push cs_push(callstack_entry_type::FILE, absolutepath);
+	ScopedPendingOrgOverride pending_override_scope;
+	ScopedLineOrgOverride line_override_scope(false);
+	ScopedFileOrgOverride file_override_scope;
 
 	sourcefile file;
 	file.contents = nullptr;
+	file.line_meta = nullptr;
 	file.numlines = 0;
 	int startif=numif;
 	if (!filecontents.exists(absolutepath))
@@ -65,7 +104,9 @@ void assemblefile(const char * filename)
 			return;
 		}
 		sourcefile& newfile = filecontents.create(absolutepath);
-		newfile.contents =split(temp, '\n');
+		int total_lines = 0;
+		newfile.contents = split(temp, '\n', &total_lines);
+		newfile.line_meta = (unsigned char*)calloc((size_t)(total_lines > 0 ? total_lines : 1), sizeof(unsigned char));
 		newfile.data = temp;
 		for (int i=0;newfile.contents[i];i++)
 		{
@@ -75,9 +116,19 @@ void assemblefile(const char * filename)
 			char * comment;
 			while((comment = strqchr(line, ';'))) {
 				if(comment[1] == '[' && comment[2] == '[') {
+					newfile.line_meta[i] |= kLineMetaHasComment;
 					// block comment - find where it ends
 					char* theline = comment + 3;
 					char* comment_end = strstr(theline, "]]");
+					if (comment_end != nullptr) {
+						if (text_has_org_override(theline, (size_t)(comment_end - theline))) {
+							newfile.line_meta[i] |= kLineMetaOrgOverride;
+						}
+					} else {
+						if (text_has_org_override(theline, strlen(theline))) {
+							newfile.line_meta[i] |= kLineMetaOrgOverride;
+						}
+					}
 					while(comment_end == nullptr) {
 						i_temp++;
 						char* new_line = newfile.contents[i_temp];
@@ -89,7 +140,12 @@ void assemblefile(const char * filename)
 							// but don't go looking at any other lines
 							goto break_outer;
 						}
+						newfile.line_meta[i_temp] |= kLineMetaHasComment;
 						comment_end = strstr(new_line, "]]");
+						size_t seg_len = comment_end ? (size_t)(comment_end - new_line) : strlen(new_line);
+						if (text_has_org_override(new_line, seg_len)) {
+							newfile.line_meta[i] |= kLineMetaOrgOverride;
+						}
 						// this line is itself part of the comment, so ignore it
 						//new_line[0] = 0;
 						// except not like that^, because that will break the
@@ -107,6 +163,10 @@ void assemblefile(const char * filename)
 					memmove(comment, comment_end, strlen(comment_end) + 1);
 					// and then recheck for ; in the line again...
 				} else {
+					newfile.line_meta[i] |= kLineMetaHasComment;
+					if (text_has_org_override(comment + 1, strlen(comment + 1))) {
+						newfile.line_meta[i] |= kLineMetaOrgOverride;
+					}
 					*comment = 0;
 				}
 			}
@@ -129,6 +189,8 @@ void assemblefile(const char * filename)
 				char* line_end = line + strlen(line);
 				while(*otherline) *line_end++ = *otherline++;
 				*line_end = '\0';
+				newfile.line_meta[i] |= newfile.line_meta[i+j];
+				newfile.line_meta[i+j] = 0;
 				static char nullstr[]="";
 				newfile.contents[i+j]=nullstr;
 			}
@@ -142,13 +204,26 @@ void assemblefile(const char * filename)
 	{
 		string connectedline;
 		int skiplines = getconnectedlines<char**>(file.contents, i, connectedline);
+		unsigned char meta = 0;
+		if (file.line_meta)
+		{
+			for (int k = 0; k <= skiplines && (i + k) < file.numlines; ++k)
+			{
+				meta |= file.line_meta[i + k];
+			}
+		}
 
-		bool was_loop_end = do_line_logic(connectedline, absolutepath, i);
+		bool was_loop_end = do_line_logic(connectedline, absolutepath, i, meta);
 		i += skiplines;
 
 		// if a loop ended on this line, should it run again?
 		if (was_loop_end && whilestatus[numif].cond)
 			i = whilestatus[numif].startline - 1;
+	}
+	if (pending_org_override)
+	{
+		asar_throw_warning(2, warning_id_unused_org_override);
+		pending_org_override = false;
 	}
 	while (in_macro_def > 0)
 	{

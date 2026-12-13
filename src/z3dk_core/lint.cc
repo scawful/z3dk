@@ -119,6 +119,29 @@ bool IsReturnMnemonic(std::string_view mn) {
   return mn == "RTS" || mn == "RTL" || mn == "RTI";
 }
 
+bool IsValueLoadPea(const std::vector<uint8_t>& rom, int pc, int blk_end_pc) {
+  // Model immediate DBR/DP setup (`PEA $xxxx : PLB [: PLB]` and
+  // `PEA $xxxx : PLD`) while leaving synthetic return-address pushes
+  // (`PEA .ret-1 : JML/JMP/...`) untracked.
+  if (pc + 3 >= blk_end_pc) {
+    return false;
+  }
+  uint8_t next_op = rom[pc + 3];
+  return next_op == 0xAB || next_op == 0x2B;  // PLB or PLD
+}
+
+bool IsDataPushPei(const std::vector<uint8_t>& rom, int pc, int blk_end_pc) {
+  // `PEI ($dp)` always pushes 2 bytes; skip synthetic jump/return trampolines.
+  if (pc + 2 < blk_end_pc) {
+    uint8_t next_op = rom[pc + 2];
+    if (next_op == 0x5C || next_op == 0x4C ||
+        next_op == 0x6B || next_op == 0x60) {
+      return false;  // JML, JMP, RTL, RTS
+    }
+  }
+  return true;
+}
+
 bool IsHookAddress(const std::vector<Hook>& hooks, uint32_t address) {
   // hooks.json uses the org address ($00 bank); written blocks use the
   // FastROM mirror ($80 bank). Compare without the mirror bit.
@@ -937,25 +960,11 @@ LintResult RunLint(const AssembleResult& result, const LintOptions& options) {
   bool check_org_collision = IsOrgCollisionEnabled(options);
   bool check_hooks = options.warn_unauthorized_hook;
   bool check_bank_capacity = options.warn_bank_full_percent > 0;
-  if (check_org_collision || check_hooks || check_bank_capacity) {
-    struct Range {
-      uint32_t start = 0;
-      uint32_t end = 0;
-    };
-    std::vector<Range> ranges;
-    if (check_org_collision) {
-      ranges.reserve(result.written_blocks.size());
-    }
+  if (check_hooks || check_bank_capacity) {
     std::unordered_map<uint8_t, size_t> bank_usage;
     for (const auto& block : result.written_blocks) {
       if (block.num_bytes <= 0) {
         continue;
-      }
-      Range range;
-      range.start = static_cast<uint32_t>(block.snes_offset);
-      range.end = static_cast<uint32_t>(block.snes_offset + block.num_bytes);
-      if (check_org_collision) {
-        ranges.push_back(range);
       }
       if (check_bank_capacity) {
         uint8_t bank = (block.snes_offset >> 16) & 0xFF;
@@ -969,7 +978,7 @@ LintResult RunLint(const AssembleResult& result, const LintOptions& options) {
         // Let's check against known_hooks.
         bool is_known = false;
         // Address is SNES
-        uint32_t addr = range.start;
+        uint32_t addr = static_cast<uint32_t>(block.snes_offset);
         // Basic check for freespace (e.g. $F00000+ or ends of banks $7000-$7FFF in LoROM)
         bool is_freespace = (addr >= 0xF00000) || ((addr & 0xFFFF) >= 0x8000 && (addr & 0x7FFF) >= 0x7000);
         
@@ -996,27 +1005,204 @@ LintResult RunLint(const AssembleResult& result, const LintOptions& options) {
         }
       }
     }
+  }
 
-    if (check_org_collision) {
-      std::sort(ranges.begin(), ranges.end(),
-                [](const Range& a, const Range& b) {
-                  if (a.start != b.start) {
-                    return a.start < b.start;
-                  }
-                  return a.end < b.end;
-                });
-      for (size_t i = 1; i < ranges.size(); ++i) {
-        const auto& prev = ranges[i - 1];
-        const auto& curr = ranges[i];
-        if (curr.start < prev.end) {
-          std::string message = "ORG collision: overlap between $";
-          char buffer[64];
-          std::snprintf(buffer, sizeof(buffer), "%06X-$%06X and $%06X-$%06X",
-                        prev.start, prev.end - 1, curr.start, curr.end - 1);
-          message += buffer;
-          AddDiagnostic(&out, DiagnosticSeverity::kError, message, curr.start,
-                        sources);
+  if (check_org_collision) {
+    struct OrgRange {
+      uint32_t cmp_start = 0;
+      uint32_t cmp_end = 0;
+      uint32_t snes_start = 0;
+      uint32_t snes_end = 0;
+      size_t order = 0;
+      std::string filename;
+      int line = 0;
+      std::string macro_body_filename;
+      int macro_body_line = 0;
+      bool allow_override = false;
+    };
+    std::vector<OrgRange> org_ranges;
+    if (!result.write_regions.empty()) {
+      org_ranges.reserve(result.write_regions.size());
+      for (size_t idx = 0; idx < result.write_regions.size(); ++idx) {
+        const auto& region = result.write_regions[idx];
+        if (region.num_bytes <= 0 || region.pc_offset < 0) {
+          continue;
         }
+        OrgRange r;
+        r.cmp_start = static_cast<uint32_t>(region.pc_offset);
+        r.cmp_end = r.cmp_start + static_cast<uint32_t>(region.num_bytes);
+        r.snes_start = region.snes_offset;
+        r.snes_end = region.snes_offset + static_cast<uint32_t>(region.num_bytes);
+        r.order = org_ranges.size();
+        r.filename = region.filename;
+        r.line = region.line;
+        r.macro_body_filename = region.macro_body_filename;
+        r.macro_body_line = region.macro_body_line;
+        r.allow_override = region.allow_override;
+        org_ranges.push_back(std::move(r));
+      }
+    } else {
+      // Fallback for synthetic AssembleResult callers that only populate
+      // written_blocks (where pc_offset may be left at 0).
+      org_ranges.reserve(result.written_blocks.size());
+      for (size_t idx = 0; idx < result.written_blocks.size(); ++idx) {
+        const auto& block = result.written_blocks[idx];
+        if (block.num_bytes <= 0) {
+          continue;
+        }
+        OrgRange r;
+        r.cmp_start = static_cast<uint32_t>(block.snes_offset);
+        r.cmp_end = r.cmp_start + static_cast<uint32_t>(block.num_bytes);
+        r.snes_start = r.cmp_start;
+        r.snes_end = r.cmp_end;
+        r.order = org_ranges.size();
+        org_ranges.push_back(std::move(r));
+      }
+    }
+
+    std::sort(org_ranges.begin(), org_ranges.end(),
+              [](const OrgRange& a, const OrgRange& b) {
+                if (a.cmp_start != b.cmp_start) {
+                  return a.cmp_start < b.cmp_start;
+                }
+                if (a.cmp_end != b.cmp_end) {
+                  return a.cmp_end < b.cmp_end;
+                }
+                return a.order < b.order;
+              });
+
+    if (org_ranges.size() >= 2) {
+      const size_t kNone = org_ranges.size();
+      std::vector<size_t> first_earlier_for_later(org_ranges.size(), kNone);
+      std::vector<size_t> active;
+      active.reserve(8);
+      for (size_t i = 0; i < org_ranges.size(); ++i) {
+        const auto& curr = org_ranges[i];
+        size_t write_pos = 0;
+        for (size_t j = 0; j < active.size(); ++j) {
+          size_t idx = active[j];
+          if (org_ranges[idx].cmp_end <= curr.cmp_start) {
+            continue;
+          }
+          active[write_pos++] = idx;
+          size_t earlier_idx = (org_ranges[idx].order <= curr.order) ? idx : i;
+          size_t later_idx = (org_ranges[idx].order <= curr.order) ? i : idx;
+          if (org_ranges[later_idx].allow_override) {
+            continue;
+          }
+          size_t& best = first_earlier_for_later[later_idx];
+          if (best == kNone ||
+              org_ranges[earlier_idx].order < org_ranges[best].order) {
+            best = earlier_idx;
+          }
+        }
+        active.resize(write_pos);
+        active.push_back(i);
+      }
+
+      auto format_loc = [](const std::string& file, int line) -> std::string {
+        std::string loc = file;
+        if (line > 0) {
+          loc += ":" + std::to_string(line);
+        }
+        return loc;
+      };
+
+      struct CollisionHit {
+        size_t later_idx;
+        size_t earlier_idx;
+      };
+      std::vector<CollisionHit> hits;
+      for (size_t later_idx = 0; later_idx < org_ranges.size(); ++later_idx) {
+        size_t earlier_idx = first_earlier_for_later[later_idx];
+        if (earlier_idx != kNone) {
+          hits.push_back({later_idx, earlier_idx});
+        }
+      }
+      std::sort(hits.begin(), hits.end(),
+                [&org_ranges](const CollisionHit& a, const CollisionHit& b) {
+                  return org_ranges[a.later_idx].order <
+                         org_ranges[b.later_idx].order;
+                });
+
+      for (size_t h = 0; h < hits.size();) {
+        const size_t earlier_idx = hits[h].earlier_idx;
+        const size_t first_later_idx = hits[h].later_idx;
+        size_t end_h = h + 1;
+        while (end_h < hits.size() &&
+               hits[end_h].earlier_idx == earlier_idx) {
+          const OrgRange& prev = org_ranges[hits[end_h - 1].later_idx];
+          const OrgRange& curr = org_ranges[hits[end_h].later_idx];
+          const bool same_file =
+              !prev.filename.empty() && prev.filename == curr.filename;
+          const bool consecutive_order = (prev.order + 1 == curr.order);
+          const bool contiguous_bytes =
+              prev.cmp_end == curr.cmp_start &&
+              (prev.snes_start & 0xFF0000) == (curr.snes_start & 0xFF0000) &&
+              prev.snes_end == curr.snes_start;
+          const bool macro_boundary =
+              !prev.macro_body_filename.empty() ||
+              !curr.macro_body_filename.empty();
+          if (!same_file || !consecutive_order || !contiguous_bytes ||
+              !macro_boundary) {
+            break;
+          }
+          ++end_h;
+        }
+
+        const size_t folded_count = end_h - h;
+        const OrgRange& earlier = org_ranges[earlier_idx];
+        const OrgRange& first_later = org_ranges[first_later_idx];
+        const OrgRange& last_later = org_ranges[hits[end_h - 1].later_idx];
+
+        char buffer[96];
+        std::snprintf(buffer, sizeof(buffer),
+                      "ORG collision: overlap between $%06X-$%06X and $%06X-$%06X",
+                      earlier.snes_start, earlier.snes_end - 1,
+                      first_later.snes_start, last_later.snes_end - 1);
+        std::string message(buffer);
+        std::string notes;
+        if (!earlier.filename.empty()) {
+          notes += "first written at " + format_loc(earlier.filename, earlier.line);
+          if (!earlier.macro_body_filename.empty()) {
+            notes += ", macro body " +
+                     format_loc(earlier.macro_body_filename, earlier.macro_body_line);
+          }
+        }
+        if (!first_later.macro_body_filename.empty()) {
+          if (!notes.empty()) {
+            notes += "; ";
+          }
+          notes += "expanded from macro body " +
+                   format_loc(first_later.macro_body_filename,
+                              first_later.macro_body_line);
+        }
+        if (folded_count > 1) {
+          if (!notes.empty()) {
+            notes += "; ";
+          }
+          notes += "first call " +
+                   format_loc(first_later.filename, first_later.line) + ", +" +
+                   std::to_string(folded_count - 1) + " more through " +
+                   format_loc(last_later.filename, last_later.line);
+        }
+        if (!notes.empty()) {
+          message += " (" + notes + ")";
+        }
+
+        if (!first_later.filename.empty()) {
+          Diagnostic diag;
+          diag.severity = DiagnosticSeverity::kError;
+          diag.message = std::move(message);
+          diag.filename = first_later.filename;
+          diag.line = first_later.line;
+          diag.column = 1;
+          out.diagnostics.push_back(std::move(diag));
+        } else {
+          AddDiagnostic(&out, DiagnosticSeverity::kError, message,
+                        first_later.snes_start, sources);
+        }
+        h = end_h;
       }
     }
   }
@@ -1304,11 +1490,14 @@ LintResult RunLint(const AssembleResult& result, const LintOptions& options) {
     int x_width = 1;
     bool m_known = true;
     bool x_known = true;
+    bool m_explicit = false;
+    bool x_explicit = false;
     std::vector<PushEntry> stack;
     int phb_pushes = 0;
     int phk_pushes = 0;
     int plb_pulls = 0;
     std::vector<std::pair<int, int>> saved_mx;
+    std::vector<std::pair<bool, bool>> saved_mx_explicit;
   };
 
   struct CallEdge {
@@ -1342,14 +1531,17 @@ LintResult RunLint(const AssembleResult& result, const LintOptions& options) {
       if (contract->expected_m.has_value()) {
         init.m_width = (*contract->expected_m == 16) ? 2 : 1;
         init.m_known = true;
+        init.m_explicit = true;
       }
       if (contract->expected_x.has_value()) {
         init.x_width = (*contract->expected_x == 16) ? 2 : 1;
         init.x_known = true;
+        init.x_explicit = true;
       }
     }
 
-    using VisitKey = std::tuple<int, int, int, bool, bool, size_t, int>;
+    using VisitKey =
+        std::tuple<int, int, int, bool, bool, bool, bool, size_t, int>;
     std::set<VisitKey> visited;
     std::deque<std::pair<uint32_t, CfgState>> worklist;
     worklist.emplace_back(routine_start, std::move(init));
@@ -1379,17 +1571,20 @@ LintResult RunLint(const AssembleResult& result, const LintOptions& options) {
           if (override.m_width > 0) {
             state.m_width = override.m_width;
             state.m_known = true;
+            state.m_explicit = true;
           }
           if (override.x_width > 0) {
             state.x_width = override.x_width;
             state.x_known = true;
+            state.x_explicit = true;
           }
         }
       }
 
       int bank_net = state.phb_pushes + state.phk_pushes - state.plb_pulls;
       VisitKey vkey{pc, state.m_width, state.x_width, state.m_known,
-                    state.x_known, state.stack.size(), bank_net};
+                    state.x_known, state.m_explicit, state.x_explicit,
+                    state.stack.size(), bank_net};
       if (!visited.insert(vkey).second) {
         continue;
       }
@@ -1414,16 +1609,18 @@ LintResult RunLint(const AssembleResult& result, const LintOptions& options) {
                            snes);
         }
         int actual_size = emitted_inst_size(snes, blk_end_snes);
-        if (options.check_immediate_width_mismatch && state.m_known &&
-            (actual_size == 2 || actual_size == 3) &&
-            actual_size != (1 + state.m_width)) {
-          char buf[160];
-          std::snprintf(
-              buf, sizeof(buf),
-              "Immediate width mismatch at $%06X: %s immediate assembled as "
-              "%d-bit while M is %d-bit",
-              snes, info.mnemonic, (actual_size - 1) * 8, state.m_width * 8);
-          emit_unique_diag(DiagnosticSeverity::kError, buf, snes);
+        if ((actual_size == 2 || actual_size == 3) &&
+            actual_size != (1 + m_width)) {
+          if (options.check_immediate_width_mismatch && state.m_known &&
+              state.m_explicit) {
+            char buf[160];
+            std::snprintf(
+                buf, sizeof(buf),
+                "Immediate width mismatch at $%06X: %s immediate assembled as "
+                "%d-bit while M is %d-bit",
+                snes, info.mnemonic, (actual_size - 1) * 8, state.m_width * 8);
+            emit_unique_diag(DiagnosticSeverity::kError, buf, snes);
+          }
           step_size = actual_size;
         }
       }
@@ -1434,16 +1631,18 @@ LintResult RunLint(const AssembleResult& result, const LintOptions& options) {
                            snes);
         }
         int actual_size = emitted_inst_size(snes, blk_end_snes);
-        if (options.check_immediate_width_mismatch && state.x_known &&
-            (actual_size == 2 || actual_size == 3) &&
-            actual_size != (1 + state.x_width)) {
-          char buf[160];
-          std::snprintf(
-              buf, sizeof(buf),
-              "Immediate width mismatch at $%06X: %s immediate assembled as "
-              "%d-bit while X is %d-bit",
-              snes, info.mnemonic, (actual_size - 1) * 8, state.x_width * 8);
-          emit_unique_diag(DiagnosticSeverity::kError, buf, snes);
+        if ((actual_size == 2 || actual_size == 3) &&
+            actual_size != (1 + x_width)) {
+          if (options.check_immediate_width_mismatch && state.x_known &&
+              state.x_explicit) {
+            char buf[160];
+            std::snprintf(
+                buf, sizeof(buf),
+                "Immediate width mismatch at $%06X: %s immediate assembled as "
+                "%d-bit while X is %d-bit",
+                snes, info.mnemonic, (actual_size - 1) * 8, state.x_width * 8);
+            emit_unique_diag(DiagnosticSeverity::kError, buf, snes);
+          }
           step_size = actual_size;
         }
       }
@@ -1509,6 +1708,21 @@ LintResult RunLint(const AssembleResult& result, const LintOptions& options) {
           state.stack.push_back({'P', 1, snes});
           state.saved_mx.emplace_back(state.m_known ? state.m_width : 0,
                                       state.x_known ? state.x_width : 0);
+        } else if (opcode == 0xF4) {  // PEA abs (always pushes 2 bytes)
+          if (IsValueLoadPea(result.rom_data, pc, blk_end_pc)) {
+            state.stack.push_back({'E', 2, snes});
+          }
+        } else if (opcode == 0xD4) {  // PEI (dp) (always pushes 2 bytes)
+          if (IsDataPushPei(result.rom_data, pc, blk_end_pc)) {
+            state.stack.push_back({'I', 2, snes});
+          }
+        } else if (opcode == 0xAB && !state.stack.empty() &&
+                   state.stack.back().reg == 'E') {  // PLB from PEA
+          if (state.stack.back().width_bytes > 1) {
+            state.stack.back().width_bytes--;
+          } else {
+            state.stack.pop_back();
+          }
         } else if (IsPullMnemonic(mn)) {
           int pull_width = 1;
           if (opcode == 0x68) pull_width = m_width;       // PLA
@@ -1551,46 +1765,66 @@ LintResult RunLint(const AssembleResult& result, const LintOptions& options) {
         if (mask & 0x20) {
           state.m_width = 2;
           state.m_known = true;
+          state.m_explicit = true;
         }
         if (mask & 0x10) {
           state.x_width = 2;
           state.x_known = true;
+          state.x_explicit = true;
         }
       } else if (opcode == 0xE2 && operand_size == 1) {  // SEP
         uint8_t mask = result.rom_data[pc + 1];
         if (mask & 0x20) {
           state.m_width = 1;
           state.m_known = true;
+          state.m_explicit = true;
         }
         if (mask & 0x10) {
           state.x_width = 1;
           state.x_known = true;
+          state.x_explicit = true;
         }
+      } else if (opcode == 0x08 && options.warn_stack_balance) {  // PHP
+        state.saved_mx_explicit.emplace_back(state.m_explicit,
+                                             state.x_explicit);
       } else if (opcode == 0x28) {  // PLP
         if (!state.saved_mx.empty()) {
           auto saved = state.saved_mx.back();
           state.saved_mx.pop_back();
+          std::pair<bool, bool> saved_exp{false, false};
+          if (!state.saved_mx_explicit.empty()) {
+            saved_exp = state.saved_mx_explicit.back();
+            state.saved_mx_explicit.pop_back();
+          }
           if (saved.first > 0) {
             state.m_width = saved.first;
             state.m_known = true;
+            state.m_explicit = saved_exp.first;
           } else {
             state.m_known = false;
+            state.m_explicit = false;
           }
           if (saved.second > 0) {
             state.x_width = saved.second;
             state.x_known = true;
+            state.x_explicit = saved_exp.second;
           } else {
             state.x_known = false;
+            state.x_explicit = false;
           }
         } else {
           state.m_known = false;
           state.x_known = false;
+          state.m_explicit = false;
+          state.x_explicit = false;
         }
       } else if (opcode == 0xFB) {  // XCE
         state.m_width = 1;
         state.x_width = 1;
         state.m_known = true;
         state.x_known = true;
+        state.m_explicit = true;
+        state.x_explicit = true;
       }
 
       // Return instructions: check stack, PHB/PLB, hook return kind, and expected_exit_m/x
@@ -2083,6 +2317,26 @@ LintResult RunLint(const AssembleResult& result, const LintOptions& options) {
         diag.column = 1;
         out.diagnostics.push_back(std::move(diag));
       }
+    }
+  }
+
+  // @table annotation validation
+  if (options.check_table_annotations) {
+    const auto tables = ExtractTables(result);
+    for (const auto& table : tables) {
+      if (table.validation_error.empty()) {
+        continue;
+      }
+      const std::string rule = table.validation_rule.empty()
+                                   ? "table-annotation-invalid"
+                                   : table.validation_rule;
+      Diagnostic diag;
+      diag.severity = DiagnosticSeverity::kWarning;
+      diag.message = "[" + rule + "] " + table.validation_error;
+      diag.filename = table.filename;
+      diag.line = table.line;
+      diag.column = 1;
+      out.diagnostics.push_back(std::move(diag));
     }
   }
 

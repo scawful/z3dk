@@ -46,7 +46,67 @@ bool setmapper();
 void assemblefile(const char * filename);
 void assembleline(const char * fname, int linenum, const char * line, int& single_line_for_tracker);
 
-bool do_line_logic(const char* line, const char* filename, int lineno);
+static constexpr unsigned char kLineMetaHasComment = 0x01;
+static constexpr unsigned char kLineMetaOrgOverride = 0x02;
+
+extern bool pending_org_override;
+extern bool current_line_org_override;
+extern bool current_line_org_override_used;
+extern bool current_macro_override;
+extern bool current_org_override;
+extern unsigned int current_org_epoch;
+
+struct ScopedPendingOrgOverride {
+	bool prev;
+	ScopedPendingOrgOverride() : prev(pending_org_override) {
+		pending_org_override = false;
+	}
+	~ScopedPendingOrgOverride() {
+		pending_org_override = prev;
+	}
+};
+
+struct ScopedLineOrgOverride {
+	bool prev;
+	bool prev_used;
+	explicit ScopedLineOrgOverride(bool value)
+		: prev(current_line_org_override),
+		  prev_used(current_line_org_override_used) {
+		current_line_org_override = value;
+		current_line_org_override_used = false;
+	}
+	~ScopedLineOrgOverride() {
+		current_line_org_override = prev;
+		current_line_org_override_used = prev_used;
+	}
+};
+
+struct ScopedMacroOrgOverride {
+	bool prev;
+	explicit ScopedMacroOrgOverride(bool value) : prev(current_macro_override) {
+		current_macro_override = value;
+	}
+	~ScopedMacroOrgOverride() {
+		current_macro_override = prev;
+	}
+};
+
+struct ScopedFileOrgOverride {
+	bool prev_override;
+	unsigned int prev_epoch;
+	ScopedFileOrgOverride()
+		: prev_override(current_org_override),
+		  prev_epoch(current_org_epoch) {}
+	~ScopedFileOrgOverride() {
+		if (current_org_epoch == prev_epoch) {
+			current_org_override = prev_override;
+		} else {
+			current_org_override = false;
+		}
+	}
+};
+
+bool do_line_logic(const char* line, const char* filename, int lineno, unsigned char line_meta = 0);
 
 bool file_included_once(const char* file);
 
@@ -191,6 +251,7 @@ bool in_top_level_file();
 const char* get_current_file_name();
 int get_current_line();
 const char* get_current_block();
+bool get_outermost_macro_callsite(const char** out_file, int* out_line);
 
 void get_full_printable_callstack(autoarray<printable_callstack_entry>* out, int indentation, bool add_lines);
 

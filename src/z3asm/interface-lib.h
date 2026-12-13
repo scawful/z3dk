@@ -84,6 +84,9 @@ struct z3dk_write_region {
 	int numbytes;
 	const char * filename;
 	int line;
+	const char * macro_body_filename;
+	int macro_body_line;
+	int allow_override;
 };
 
 struct patchparams {

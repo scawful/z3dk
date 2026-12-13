@@ -45,6 +45,9 @@ struct WriteRegion {
   int num_bytes = 0;
   std::string filename;
   int line = 0;
+  std::string macro_body_filename;
+  int macro_body_line = 0;
+  bool allow_override = false;
 };
 
 struct SourceFile {

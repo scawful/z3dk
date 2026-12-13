@@ -35,6 +35,8 @@ static bool in_sub_struct = false;
 static bool static_struct = false;
 static bool in_spcblock = false;
 static bool current_write_is_code = false;
+static bool current_org_override = false;
+static bool current_pushpc_override = false;
 
 struct ScopedWriteKind {
 	bool prev;
@@ -91,6 +93,7 @@ inline void verifysnespos()
 		startpos=0x008000;
 		realstartpos=0x008000;
 		snespos_valid = true;
+		current_org_override = false;
 		if (pass == 2) break_write_region();
 	}
 }
@@ -181,6 +184,28 @@ inline void step(int num)
 	bytes+=num;
 }
 
+static void record_write_region_here(int pcoffset, int snesoffset, int numbytes)
+{
+	const char* cur_file = get_current_file_name();
+	int cur_line = get_current_line() + 1;
+	const char* call_file = nullptr;
+	int call_line = 0;
+	const char* filename = cur_file;
+	int line = cur_line;
+	const char* macro_body_file = nullptr;
+	int macro_body_line = 0;
+	if (get_outermost_macro_callsite(&call_file, &call_line))
+	{
+		filename = call_file;
+		line = call_line;
+		macro_body_file = cur_file;
+		macro_body_line = cur_line;
+	}
+	bool allow_override = current_org_override || current_pushpc_override || current_macro_override;
+	record_write_region(pcoffset, snesoffset, numbytes, filename, line,
+		macro_body_file, macro_body_line, allow_override);
+}
+
 inline void write1_65816(unsigned int num)
 {
 	verifysnespos();
@@ -194,7 +219,7 @@ inline void write1_65816(unsigned int num)
 		}
 		writeromdata_byte(pcpos, (unsigned char)num, freespaceid != 0);
 		record_rom_span(pcpos, realsnespos & 0xFFFFFF, 1, current_write_is_code);
-		record_write_region(pcpos, realsnespos & 0xFFFFFF, 1, get_current_file_name(), get_current_line() + 1);
+		record_write_region_here(pcpos, realsnespos & 0xFFFFFF, 1);
 		if (pcpos>=romlen) {
 			if(pcpos - romlen > 0) writeromdata_bytes(romlen, freespacebyte, pcpos - romlen, false);
 			romlen=pcpos+1;
@@ -598,6 +623,8 @@ struct pushable {
 	int snesstartreal;
 	int freeid;
 	int freest;
+	bool prev_org_override;
+	bool prev_pushpc_override;
 	int arch1;
 	int arch2;
 	int arch3;
@@ -725,6 +752,11 @@ void initstuff()
 	reset_rom_spans();
 	reset_write_regions();
 	current_write_is_code = false;
+	current_org_override = false;
+	current_pushpc_override = false;
+	pending_org_override = false;
+	current_line_org_override = false;
+	current_macro_override = false;
 
 	push_warnings(false);
 
@@ -950,7 +982,10 @@ static void push_pc()
 	pushpc[pushpcnum].snesstartreal=realstartpos;
 	pushpc[pushpcnum].freeid=freespaceid;
 	pushpc[pushpcnum].freest=freespacestart;
+	pushpc[pushpcnum].prev_org_override=current_org_override;
+	pushpc[pushpcnum].prev_pushpc_override=current_pushpc_override;
 	pushpcnum++;
+	current_org_override = false;
 }
 
 static void pop_pc()
@@ -963,6 +998,8 @@ static void pop_pc()
 	realstartpos=pushpc[pushpcnum].snesstartreal;
 	freespaceid=pushpc[pushpcnum].freeid;
 	freespacestart=pushpc[pushpcnum].freest;
+	current_org_override=pushpc[pushpcnum].prev_org_override;
+	current_pushpc_override=pushpc[pushpcnum].prev_pushpc_override;
 	if (pass == 2) break_write_region();
 }
 
@@ -1730,6 +1767,7 @@ void assembleblock(const char * block, int& single_line_for_tracker)
 		startpos=(int)num;
 		realstartpos=(int)num;
 		snespos_valid = true;
+		current_org_override = current_line_org_override;
 		if (pass == 2) break_write_region();
 	}
 #define ret_error(errid) { asar_throw_error(0, error_type_block, errid); return; }
@@ -2140,6 +2178,7 @@ void assembleblock(const char * block, int& single_line_for_tracker)
 			asar_throw_error(0, error_type_block, error_id_invalid_freespace_request);
 		if(!this_fs_settings.write_rats) this_fs_settings.flag_cleaned = true;
 		freespaceend();
+		current_org_override = false;
 		freespaceid = freespaceidnext++;
 		freespace_data& thisfs = freespaces[freespaceid];
 
@@ -2176,7 +2215,7 @@ void assembleblock(const char * block, int& single_line_for_tracker)
 				int rats_pc = snestopc(rats_snes);
 				if (rats_pc >= 0) {
 					record_rom_span(rats_pc, rats_snes, 8, false);
-					record_write_region(rats_pc, rats_snes, 8, get_current_file_name(), get_current_line() + 1);
+					record_write_region_here(rats_pc, rats_snes, 8);
 				}
 			}
 		}
@@ -2272,12 +2311,16 @@ void assembleblock(const char * block, int& single_line_for_tracker)
 		pushpc[pushpcnum].snesstartreal=realstartpos;
 		pushpc[pushpcnum].freeid=freespaceid;
 		pushpc[pushpcnum].freest=freespacestart;
+		pushpc[pushpcnum].prev_org_override=current_org_override;
+		pushpc[pushpcnum].prev_pushpc_override=current_pushpc_override;
 		pushpcnum++;
 		snespos=(int)0xFFFFFFFF;
 		startpos= (int)0xFFFFFFFF;
 		realsnespos= (int)0xFFFFFFFF;
 		realstartpos= (int)0xFFFFFFFF;
 		snespos_valid = false;
+		current_org_override = false;
+		current_pushpc_override = current_pushpc_override || current_line_org_override;
 		if (pass == 2) break_write_region();
 	}
 	else if (is0("pullpc"))
@@ -2293,6 +2336,8 @@ void assembleblock(const char * block, int& single_line_for_tracker)
 		freespaceid=pushpc[pushpcnum].freeid;
 		freespacestart=pushpc[pushpcnum].freest;
 		snespos_valid = pushpc[pushpcnum].snespos_valid;
+		current_org_override = pushpc[pushpcnum].prev_org_override;
+		current_pushpc_override = pushpc[pushpcnum].prev_pushpc_override;
 		if (pass == 2) break_write_region();
 	}
 	else if (is0("pushbase"))

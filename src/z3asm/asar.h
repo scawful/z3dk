@@ -46,7 +46,44 @@ bool setmapper();
 void assemblefile(const char * filename);
 void assembleline(const char * fname, int linenum, const char * line, int& single_line_for_tracker);
 
-bool do_line_logic(const char* line, const char* filename, int lineno);
+static constexpr unsigned char kLineMetaHasComment = 0x01;
+static constexpr unsigned char kLineMetaOrgOverride = 0x02;
+
+extern bool pending_org_override;
+extern bool current_line_org_override;
+extern bool current_macro_override;
+
+struct ScopedPendingOrgOverride {
+	bool prev;
+	ScopedPendingOrgOverride() : prev(pending_org_override) {
+		pending_org_override = false;
+	}
+	~ScopedPendingOrgOverride() {
+		pending_org_override = prev;
+	}
+};
+
+struct ScopedLineOrgOverride {
+	bool prev;
+	explicit ScopedLineOrgOverride(bool value) : prev(current_line_org_override) {
+		current_line_org_override = value;
+	}
+	~ScopedLineOrgOverride() {
+		current_line_org_override = prev;
+	}
+};
+
+struct ScopedMacroOrgOverride {
+	bool prev;
+	explicit ScopedMacroOrgOverride(bool value) : prev(current_macro_override) {
+		current_macro_override = value;
+	}
+	~ScopedMacroOrgOverride() {
+		current_macro_override = prev;
+	}
+};
+
+bool do_line_logic(const char* line, const char* filename, int lineno, unsigned char line_meta = 0);
 
 bool file_included_once(const char* file);
 
@@ -191,6 +228,7 @@ bool in_top_level_file();
 const char* get_current_file_name();
 int get_current_line();
 const char* get_current_block();
+bool get_outermost_macro_callsite(const char** out_file, int* out_line);
 
 void get_full_printable_callstack(autoarray<printable_callstack_entry>* out, int indentation, bool add_lines);
 

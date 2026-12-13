@@ -7,7 +7,7 @@ This page summarizes Z3ASM behavior that is not present in stock Asar.
 - **Structured outputs** (JSON diagnostics, sourcemap, hooks.json).
 - **LSP integration** via `z3lsp` (live diagnostics, jump-to-definition).
 - **Hook tracking** with explicit metadata fields.
-- **Annotation tags** (`@watch`, `@assert`, `@abi`) for tooling.
+- **Annotation tags** (`@watch`, `@assert`, `@abi`, `@org-override`) for tooling.
 
 ## Behavioral notes
 - Z3ASM preserves Asar syntax; extensions are additive and mostly comment-based.

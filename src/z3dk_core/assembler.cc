@@ -250,6 +250,10 @@ AssembleResult Assembler::Assemble(const AssembleOptions& options) const {
     region.num_bytes = regions[i].numbytes;
     region.filename = regions[i].filename ? regions[i].filename : "";
     region.line = regions[i].line;
+    region.macro_body_filename =
+        regions[i].macro_body_filename ? regions[i].macro_body_filename : "";
+    region.macro_body_line = regions[i].macro_body_line;
+    region.allow_override = regions[i].allow_override != 0;
     result.write_regions.push_back(std::move(region));
   }
 

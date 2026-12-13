@@ -225,6 +225,49 @@ static string get_simple_callstack()
 	return e;
 }
 
+bool get_outermost_macro_callsite(const char** out_file, int* out_line)
+{
+	int first_macro = -1;
+	for (int i = 0; i < callstack.count; ++i)
+	{
+		if (callstack[i].type == callstack_entry_type::MACRO_CALL)
+		{
+			const char* content = callstack[i].content.raw();
+			if (content && strncmp(content, "___z3dk_hook_at_", 16) == 0)
+			{
+				continue;
+			}
+			first_macro = i;
+			break;
+		}
+	}
+	if (first_macro < 0)
+	{
+		return false;
+	}
+	const char* call_file = nullptr;
+	int call_line = -1;
+	for (int i = first_macro - 1; i >= 0; --i)
+	{
+		if (callstack[i].type == callstack_entry_type::LINE && call_line < 0)
+		{
+			call_line = callstack[i].lineno;
+		}
+		else if (callstack[i].type == callstack_entry_type::FILE)
+		{
+			call_file = callstack[i].content.raw();
+			break;
+		}
+	}
+	if (!call_file || !call_file[0])
+	{
+		return false;
+	}
+	if (out_file) *out_file = call_file;
+	if (out_line) *out_line = (call_line >= 0) ? (call_line + 1) : 0;
+	return true;
+}
+
 string get_callstack()
 {
 	if (simple_callstacks)

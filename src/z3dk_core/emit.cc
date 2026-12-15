@@ -637,6 +637,36 @@ bool IsOrgLine(const std::string& text) {
          std::isspace(static_cast<unsigned char>(text[3]));
 }
 
+bool HasOrgStatement(std::string_view code) {
+  bool in_single = false;
+  bool in_double = false;
+  size_t start = 0;
+  for (size_t i = 0; i <= code.size(); ++i) {
+    char c = i < code.size() ? code[i] : ':';
+    if (i < code.size()) {
+      if (c == '\'' && !in_double) {
+        in_single = !in_single;
+        continue;
+      }
+      if (c == '"' && !in_single) {
+        in_double = !in_double;
+        continue;
+      }
+      if (in_single || in_double) {
+        continue;
+      }
+    }
+    if (c == ':') {
+      std::string segment = Trim(code.substr(start, i - start));
+      if (IsOrgLine(segment)) {
+        return true;
+      }
+      start = i + 1;
+    }
+  }
+  return false;
+}
+
 // Parses "org <expr>" where expr is numbers joined by + or -
 // (e.g. "org $0DB266+$22"). Returns nullopt for defines or labels.
 std::optional<uint32_t> OrgValue(const std::string& text) {
@@ -914,7 +944,105 @@ std::vector<HookContract> ExtractHookContracts(const AssembleResult& result) {
               });
   }
 
+  // Also index per-org write_regions by file and line so hooks whose first
+  // emitted byte comes from a macro invocation still resolve to their
+  // assembled address.
+  std::unordered_map<std::string, std::unordered_map<int, uint32_t>>
+      region_line_addrs;
+  for (const auto& region : result.write_regions) {
+    if (region.num_bytes <= 0 || region.pc_offset < 0) {
+      continue;
+    }
+    if (!region.filename.empty() && region.line > 0) {
+      region_line_addrs[region.filename].try_emplace(region.line,
+                                                     region.snes_offset);
+    }
+    if (!region.macro_body_filename.empty() && region.macro_body_line > 0) {
+      region_line_addrs[region.macro_body_filename].try_emplace(
+          region.macro_body_line, region.snes_offset);
+    }
+  }
+
+  // Index pass-2 executed org directives by file and 1-based line so org-backed
+  // hooks (incsrc bodies, if/else-selected orgs, label-only hooks, expression
+  // orgs) resolve directly from executed orgs instead of scanning for bytes.
+  std::unordered_map<std::string, std::unordered_map<int, uint32_t>>
+      org_line_addrs;
+  for (const auto& org : result.executed_orgs) {
+    if (!org.filename.empty() && org.line > 0) {
+      org_line_addrs[org.filename].try_emplace(org.line, org.snes_offset);
+    }
+    if (!org.macro_body_filename.empty() && org.macro_body_line > 0) {
+      org_line_addrs[org.macro_body_filename].try_emplace(
+          org.macro_body_line, org.snes_offset);
+    }
+  }
+
+  struct ScanFile {
+    std::string path;
+    int file_id = -1;
+  };
+  std::vector<ScanFile> files_to_scan;
+  std::unordered_set<std::string> seen_paths;
   for (const auto& file : result.source_map.files) {
+    if (!file.path.empty() && seen_paths.insert(file.path).second) {
+      files_to_scan.push_back({file.path, file.id});
+    }
+  }
+  for (const auto& kv : region_line_addrs) {
+    if (!kv.first.empty() && seen_paths.insert(kv.first).second) {
+      files_to_scan.push_back({kv.first, -1});
+    }
+  }
+  for (const auto& kv : org_line_addrs) {
+    if (!kv.first.empty() && seen_paths.insert(kv.first).second) {
+      files_to_scan.push_back({kv.first, -1});
+    }
+  }
+
+  auto leading_keyword = [](std::string_view code) -> std::string {
+    size_t k = 0;
+    while (k < code.size() &&
+           (std::isalnum(static_cast<unsigned char>(code[k])) ||
+            code[k] == '_')) {
+      ++k;
+    }
+    if (k == 0 || (k < code.size() && code[k] == ':')) {
+      return {};
+    }
+    std::string kw(code.substr(0, k));
+    for (auto& c : kw) {
+      c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return kw;
+  };
+
+  for (const auto& file : files_to_scan) {
+    std::unordered_map<int, uint32_t> line_to_addr;
+    if (file.file_id >= 0) {
+      auto entries_it = entries_by_file.find(file.file_id);
+      if (entries_it != entries_by_file.end()) {
+        for (const auto& entry : entries_it->second) {
+          line_to_addr.try_emplace(entry.line, entry.address);
+        }
+      }
+    }
+    auto reg_it = region_line_addrs.find(file.path);
+    if (reg_it != region_line_addrs.end()) {
+      for (const auto& kv : reg_it->second) {
+        line_to_addr.try_emplace(kv.first, kv.second);
+      }
+    }
+    const std::unordered_map<int, uint32_t>* file_org_addrs = nullptr;
+    auto org_file_it = org_line_addrs.find(file.path);
+    if (org_file_it != org_line_addrs.end()) {
+      file_org_addrs = &org_file_it->second;
+    }
+    if (line_to_addr.empty() &&
+        (file_org_addrs == nullptr || file_org_addrs->empty())) {
+      continue;
+    }
+
     std::ifstream in(file.path);
     if (!in.is_open()) {
       continue;
@@ -925,32 +1053,99 @@ std::vector<HookContract> ExtractHookContracts(const AssembleResult& result) {
       lines.push_back(line);
     }
 
-    auto entries_it = entries_by_file.find(file.id);
     for (size_t i = 0; i < lines.size(); ++i) {
       HookDirective directive = ParseHookDirective(lines[i]);
       if (!directive.present) {
         continue;
       }
 
-      std::optional<uint32_t> resolved_addr = ParseOrgAddress(lines[i]);
-      if (!resolved_addr.has_value()) {
-        // Check a few following lines for an `org $XXXXXX` right below a comment-only `@hook`.
-        const size_t max_lookahead = std::min(lines.size(), i + 8);
-        for (size_t j = i + 1; j < max_lookahead; ++j) {
-          std::string trimmed = Trim(lines[j]);
-          if (trimmed.empty() || trimmed[0] == ';') {
-            continue;
-          }
-          resolved_addr = ParseOrgAddress(trimmed);
-          break;
+      // Resolve org-backed hooks directly from pass-2 executed org records so
+      // incsrc-bodied hooks, if/else-selected orgs with bodies after endif,
+      // label-only hooks, and expression orgs keep their contracts while dead
+      // branches (e.g. `if 0`) are dropped without scanning for later bytes.
+      std::optional<uint32_t> resolved_addr;
+      const int hook_line = static_cast<int>(i + 1);
+      std::string own_code = StripComment(lines[i]);
+      auto lookup_executed_org = [&](int target_line) -> std::optional<uint32_t> {
+        if (file_org_addrs == nullptr) {
+          return std::nullopt;
         }
-      }
-      if (!resolved_addr.has_value() && entries_it != entries_by_file.end()) {
-        int line_num = static_cast<int>(i + 1);
-        for (const auto& entry : entries_it->second) {
-          if (entry.line >= line_num) {
-            resolved_addr = entry.address;
-            break;
+        auto org_it = file_org_addrs->find(target_line);
+        if (org_it == file_org_addrs->end()) {
+          return std::nullopt;
+        }
+        return org_it->second;
+      };
+      if (HasOrgStatement(own_code)) {
+        resolved_addr = lookup_executed_org(hook_line);
+      } else if (auto org_addr = lookup_executed_org(hook_line);
+                 org_addr.has_value()) {
+        resolved_addr = *org_addr;
+      } else {
+        auto own_it = line_to_addr.find(hook_line);
+        if (own_it != line_to_addr.end()) {
+          resolved_addr = own_it->second;
+        } else {
+          int if_depth = 0;
+          bool saw_org_in_conditional = false;
+          const size_t max_scan = std::min(lines.size(), i + 128);
+          for (size_t j = i + 1; j < max_scan; ++j) {
+            if (ParseHookDirective(lines[j]).present) {
+              break;
+            }
+            std::string code = StripComment(lines[j]);
+            if (code.empty()) {
+              continue;
+            }
+            std::string kw = leading_keyword(code);
+            if (kw == "if") {
+              ++if_depth;
+              continue;
+            }
+            if (kw == "elseif" || kw == "else") {
+              if (if_depth == 0) {
+                break;
+              }
+              continue;
+            }
+            if (kw == "endif") {
+              if (if_depth == 0) {
+                break;
+              }
+              --if_depth;
+              if (if_depth == 0 && saw_org_in_conditional) {
+                break;
+              }
+              continue;
+            }
+            if (kw == "macro" || kw == "endmacro" || kw == "pullpc" ||
+                kw == "freecode" || kw == "freedata" || kw == "freespace" ||
+                kw == "freespace_noram" || kw == "bank" || kw == "base") {
+              break;
+            }
+            const int scan_line = static_cast<int>(j + 1);
+            if (HasOrgStatement(code)) {
+              if (auto org_addr = lookup_executed_org(scan_line);
+                  org_addr.has_value()) {
+                resolved_addr = *org_addr;
+                break;
+              }
+              if (if_depth == 0) {
+                break;
+              }
+              saw_org_in_conditional = true;
+              continue;
+            }
+            if (auto org_addr = lookup_executed_org(scan_line);
+                org_addr.has_value()) {
+              resolved_addr = *org_addr;
+              break;
+            }
+            auto line_it = line_to_addr.find(scan_line);
+            if (line_it != line_to_addr.end()) {
+              resolved_addr = line_it->second;
+              break;
+            }
           }
         }
       }
@@ -961,6 +1156,10 @@ std::vector<HookContract> ExtractHookContracts(const AssembleResult& result) {
       HookContract contract;
       contract.address = *resolved_addr;
       contract.name = !directive.name.empty() ? directive.name : directive.target;
+      contract.kind = directive.kind;
+      for (auto& c : contract.kind) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+      }
       contract.filename = file.path;
       contract.line = static_cast<int>(i + 1);
       if (directive.protected_size.has_value() && *directive.protected_size > 0) {

@@ -856,6 +856,15 @@ void RelativizeSourcePaths(z3dk::AssembleResult* result) {
       region.macro_body_filename = RelativeIfInsideCwd(region.macro_body_filename);
     }
   }
+  for (auto& org : result->executed_orgs) {
+    if (!org.filename.empty() && fs::path(org.filename).is_absolute()) {
+      org.filename = RelativeIfInsideCwd(org.filename);
+    }
+    if (!org.macro_body_filename.empty() &&
+        fs::path(org.macro_body_filename).is_absolute()) {
+      org.macro_body_filename = RelativeIfInsideCwd(org.macro_body_filename);
+    }
+  }
   if (result->wla_symbols.empty()) {
     return;
   }
@@ -1231,11 +1240,15 @@ int main(int argc, const char* argv[]) {
   if (should_run_lint) {
     z3dk::LintOptions lint_options;
     z3dk::ApplyLintConfig(config, &lint_options);
+    // A width the user passed on the command line counts as explicit at
+    // routine entry, so immediate-width checks run from the first opcode.
     if (options.lint_m_width_bytes.has_value()) {
       lint_options.default_m_width_bytes = *options.lint_m_width_bytes;
+      lint_options.default_m_explicit = true;
     }
     if (options.lint_x_width_bytes.has_value()) {
       lint_options.default_x_width_bytes = *options.lint_x_width_bytes;
+      lint_options.default_x_explicit = true;
     }
     if (options.lint_warn_unknown_width.has_value()) {
       lint_options.warn_unknown_width = *options.lint_warn_unknown_width;

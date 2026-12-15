@@ -14,6 +14,7 @@ namespace z3dk {
 struct HookContract {
   uint32_t address = 0;
   std::string name;
+  std::string kind;
   std::string filename;
   int line = 0;
   int protected_size = 0;

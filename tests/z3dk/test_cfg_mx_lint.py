@@ -38,7 +38,9 @@ def z3asm_path() -> pathlib.Path:
     return exe
 
 
-def _lint(z3asm: pathlib.Path, source: str) -> dict:
+def _lint(
+    z3asm: pathlib.Path, source: str, extra_args: list[str] | None = None
+) -> dict:
     with tempfile.TemporaryDirectory() as tmp:
         root = pathlib.Path(tmp)
         asm_path = root / "cfg_test.asm"
@@ -46,10 +48,10 @@ def _lint(z3asm: pathlib.Path, source: str) -> dict:
         lint_path = root / "lint.json"
         asm_path.write_text(source)
         rom_path.write_bytes(b"\x00" * 0x80000)
-        subprocess.check_call(
-            [str(z3asm), str(asm_path), str(rom_path), "--emit=lint.json"],
-            cwd=root,
-        )
+        cmd = [str(z3asm), str(asm_path), str(rom_path), "--emit=lint.json"]
+        if extra_args:
+            cmd.extend(extra_args)
+        subprocess.check_call(cmd, cwd=root)
         return json.loads(lint_path.read_text())
 
 
@@ -334,7 +336,7 @@ def test_hook_expected_exit_m_and_x_contracts(z3asm_path: pathlib.Path) -> None:
     ), lint_branch_fail
 
 
-def test_unannotated_entry_immediates_suppress_false_positives_with_controls(
+def test_unannotated_entry_immediates_suppress_false_positives(
     z3asm_path: pathlib.Path,
 ) -> None:
     # Pattern 1 (false-positive fix): unannotated helper/vanilla entries and
@@ -366,6 +368,10 @@ def test_unannotated_entry_immediates_suppress_false_positives_with_controls(
     assert lint_unannotated["success"] is True, lint_unannotated
     assert lint_unannotated["errors"] == [], lint_unannotated
 
+
+def test_explicit_width_immediate_mismatch_controls(
+    z3asm_path: pathlib.Path,
+) -> None:
     # Control 1 (real bug shape from Oracle Menu/menu_hud_cache.asm:293-300):
     # CFG join reached with M=8 on one edge and explicit REP #$20 (M=16) on the
     # fallthrough edge must still flag an 8-bit immediate mismatch.
@@ -434,3 +440,239 @@ def test_unannotated_entry_immediates_suppress_false_positives_with_controls(
         and "16-bit while M is 8-bit" in e["message"]
         for e in lint_plp_mismatch["errors"]
     ), lint_plp_mismatch
+
+
+def test_cli_lint_width_flags_count_as_explicit_at_entry(
+    z3asm_path: pathlib.Path,
+) -> None:
+    # Example (L439 item 1): user-passed --lint-m-width / --lint-x-width count
+    # as explicit widths at routine entry and catch immediate-width mismatches.
+    lint_m8 = _lint(
+        z3asm_path,
+        "lorom\n"
+        "org $008000\n"
+        "EntryM8:\n"
+        "  LDA.w #$1234\n"
+        "  RTL\n",
+        extra_args=["--lint-m-width=8"],
+    )
+    assert lint_m8["success"] is False, lint_m8
+    assert any(
+        "Immediate width mismatch" in e["message"]
+        and "16-bit while M is 8-bit" in e["message"]
+        for e in lint_m8["errors"]
+    ), lint_m8
+
+    lint_m16 = _lint(
+        z3asm_path,
+        "lorom\n"
+        "org $008000\n"
+        "EntryM16:\n"
+        "  LDA.b #$01\n"
+        "  RTL\n",
+        extra_args=["--lint-m-width=16"],
+    )
+    assert lint_m16["success"] is False, lint_m16
+    assert any(
+        "Immediate width mismatch" in e["message"]
+        and "8-bit while M is 16-bit" in e["message"]
+        for e in lint_m16["errors"]
+    ), lint_m16
+
+    lint_x8 = _lint(
+        z3asm_path,
+        "lorom\n"
+        "org $008000\n"
+        "EntryX8:\n"
+        "  LDX.w #$1234\n"
+        "  RTL\n",
+        extra_args=["--lint-x-width=8"],
+    )
+    assert lint_x8["success"] is False, lint_x8
+    assert any(
+        "Immediate width mismatch" in e["message"]
+        and "16-bit while X is 8-bit" in e["message"]
+        for e in lint_x8["errors"]
+    ), lint_x8
+
+    lint_x16 = _lint(
+        z3asm_path,
+        "lorom\n"
+        "org $008000\n"
+        "EntryX16:\n"
+        "  LDX.b #$01\n"
+        "  RTL\n",
+        extra_args=["--lint-x-width=16"],
+    )
+    assert lint_x16["success"] is False, lint_x16
+    assert any(
+        "Immediate width mismatch" in e["message"]
+        and "8-bit while X is 16-bit" in e["message"]
+        for e in lint_x16["errors"]
+    ), lint_x16
+
+    # Explicit CLI entry width survives PHP / REP / PLP restoration.
+    lint_plp = _lint(
+        z3asm_path,
+        "lorom\n"
+        "org $008000\n"
+        "EntryM8Plp:\n"
+        "  PHP\n"
+        "  REP #$20\n"
+        "  LDA.w #$1234\n"
+        "  PLP\n"
+        "  LDA.w #$5678\n"
+        "  RTL\n",
+        extra_args=["--lint-m-width=8"],
+    )
+    assert lint_plp["success"] is False, lint_plp
+    assert any(
+        "Immediate width mismatch" in e["message"]
+        and "16-bit while M is 8-bit" in e["message"]
+        for e in lint_plp["errors"]
+    ), lint_plp
+
+
+def test_cli_lint_width_flags_matching_and_default_controls(
+    z3asm_path: pathlib.Path,
+) -> None:
+    # Control (both-ways): matching --lint-m-width/--lint-x-width, omitted CLI
+    # flags (unannotated entry), and @hook override all remain clean.
+    src = (
+        "lorom\n"
+        "org $008000\n"
+        "WideEntry:\n"
+        "  LDA.w #$1234\n"
+        "  LDX.w #$5678\n"
+        "  RTL\n"
+    )
+    lint_matching = _lint(
+        z3asm_path, src, extra_args=["--lint-m-width=16", "--lint-x-width=16"]
+    )
+    assert lint_matching["success"] is True, lint_matching
+    assert lint_matching["errors"] == [], lint_matching
+
+    lint_default = _lint(z3asm_path, src)
+    assert lint_default["success"] is True, lint_default
+    assert lint_default["errors"] == [], lint_default
+
+    lint_hook_override = _lint(
+        z3asm_path,
+        "lorom\n"
+        "org $008000 : JSL WideHook ; @hook name=WideHook expected_m=16\n"
+        "org $009000\n"
+        "WideHook:\n"
+        "  LDA.w #$1234\n"
+        "  RTL\n",
+        extra_args=["--lint-m-width=8"],
+    )
+    assert lint_hook_override["success"] is True, lint_hook_override
+    assert lint_hook_override["errors"] == [], lint_hook_override
+
+
+def test_jsl_stub_with_post_call_code_checks_stub_exit_not_callee(
+    z3asm_path: pathlib.Path,
+) -> None:
+    # Example A (Oracle Dungeons/sky_elevation.asm:58-61 shape):
+    # kind=jsl stub restores M=8 via `SEP #$20 : RTS` after JSL; the callee's
+    # RTL exits M=16 by design and must not be flagged against expected_exit_m=8.
+    lint_ok = _lint(
+        z3asm_path,
+        "lorom\n"
+        "org $008000 ; @hook name=SkyStub kind=jsl expected_m=8 expected_exit_m=8 protected_size=10\n"
+        "  JSL SkyCallee\n"
+        "  SEP #$20\n"
+        "  RTS\n"
+        "  NOP #3\n"
+        "org $009000\n"
+        "SkyCallee:\n"
+        "  REP #$20\n"
+        "  LDA #$1234\n"
+        "  RTL\n",
+    )
+    assert lint_ok["success"] is True, lint_ok
+    assert lint_ok["errors"] == [], lint_ok
+
+    # Example B: the stub's own exit is still checked against expected_exit_m=8.
+    lint_bad_stub = _lint(
+        z3asm_path,
+        "lorom\n"
+        "org $008000 ; @hook name=BadStubExit kind=jsl expected_m=8 expected_exit_m=8\n"
+        "  JSL CleanCallee\n"
+        "  REP #$20\n"
+        "  RTS\n"
+        "org $009000\n"
+        "CleanCallee:\n"
+        "  RTL\n",
+    )
+    assert lint_bad_stub["success"] is False, lint_bad_stub
+    assert any(
+        "BadStubExit" in e["message"]
+        and "$008006" in e["message"]
+        and "M=16-bit" in e["message"]
+        and "expected_exit_m=8" in e["message"]
+        for e in lint_bad_stub["errors"]
+    ), lint_bad_stub
+
+    # Control A: direct kind=jsl stub with no post-call code still enforces
+    # expected_exit_m=8 on the callee's RTL.
+    lint_direct = _lint(
+        z3asm_path,
+        "lorom\n"
+        "org $008000 : JSL BadCallee ; @hook name=DirectJsl kind=jsl expected_m=8 expected_exit_m=8\n"
+        "org $009000\n"
+        "BadCallee:\n"
+        "  REP #$20\n"
+        "  LDA #$1234\n"
+        "  RTL\n",
+    )
+    assert lint_direct["success"] is False, lint_direct
+    assert any(
+        "DirectJsl" in e["message"]
+        and "M=16-bit" in e["message"]
+        and "expected_exit_m=8" in e["message"]
+        for e in lint_direct["errors"]
+    ), lint_direct
+
+    # Control B: an adjacent unannotated org right at hook+4 must not be
+    # mistaken for post-call code of a 4-byte JSL stub.
+    lint_adjacent = _lint(
+        z3asm_path,
+        "lorom\n"
+        "org $008000 : JSL BadCallee ; @hook name=AdjJsl kind=jsl expected_m=8 expected_exit_m=8\n"
+        "org $008004\n"
+        "  LDA #$01\n"
+        "org $009000\n"
+        "BadCallee:\n"
+        "  REP #$20\n"
+        "  LDA #$1234\n"
+        "  RTL\n",
+    )
+    assert lint_adjacent["success"] is False, lint_adjacent
+    assert any(
+        "AdjJsl" in e["message"]
+        and "M=16-bit" in e["message"]
+        and "expected_exit_m=8" in e["message"]
+        for e in lint_adjacent["errors"]
+    ), lint_adjacent
+
+    # Control C: NOP padding after JSL is not post-call exit-restoring code.
+    lint_nop_pad = _lint(
+        z3asm_path,
+        "lorom\n"
+        "org $008000 ; @hook name=NopPadJsl kind=jsl expected_m=8 expected_exit_m=8\n"
+        "  JSL BadCallee\n"
+        "  NOP #4\n"
+        "org $009000\n"
+        "BadCallee:\n"
+        "  REP #$20\n"
+        "  LDA #$1234\n"
+        "  RTL\n",
+    )
+    assert lint_nop_pad["success"] is False, lint_nop_pad
+    assert any(
+        "NopPadJsl" in e["message"]
+        and "M=16-bit" in e["message"]
+        and "expected_exit_m=8" in e["message"]
+        for e in lint_nop_pad["errors"]
+    ), lint_nop_pad

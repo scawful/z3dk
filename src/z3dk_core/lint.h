@@ -19,6 +19,8 @@ struct Hook {
 struct LintOptions {
   int default_m_width_bytes = 1;
   int default_x_width_bytes = 1;
+  bool default_m_explicit = false;
+  bool default_x_explicit = false;
   bool warn_unknown_width = true;
   bool warn_branch_outside_bank = true;
   bool warn_org_collision = true;

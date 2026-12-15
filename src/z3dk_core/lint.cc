@@ -119,15 +119,21 @@ bool IsReturnMnemonic(std::string_view mn) {
   return mn == "RTS" || mn == "RTL" || mn == "RTI";
 }
 
-bool IsValueLoadPea(const std::vector<uint8_t>& rom, int pc, int blk_end_pc) {
-  // Model immediate DBR/DP setup (`PEA $xxxx : PLB [: PLB]` and
-  // `PEA $xxxx : PLD`) while leaving synthetic return-address pushes
-  // (`PEA .ret-1 : JML/JMP/...`) untracked.
+bool IsValueLoadPeaOrPer(const std::vector<uint8_t>& rom, int pc,
+                         int blk_end_pc) {
+  // Model immediate value/address loads (`PEA $xxxx` / `PER label` followed by
+  // `PLB [: PLB]`, `PLD`, `PLA`, `PLX`, or `PLY`) while leaving synthetic
+  // return-address pushes (`PEA .ret-1` / `PER .ret-1 : ... : JML/JMP/RTL`)
+  // untracked.
   if (pc + 3 >= blk_end_pc) {
     return false;
   }
   uint8_t next_op = rom[pc + 3];
-  return next_op == 0xAB || next_op == 0x2B;  // PLB or PLD
+  return next_op == 0xAB ||  // PLB
+         next_op == 0x2B ||  // PLD
+         next_op == 0x68 ||  // PLA
+         next_op == 0xFA ||  // PLX
+         next_op == 0x7A;    // PLY
 }
 
 bool IsDataPushPei(const std::vector<uint8_t>& rom, int pc, int blk_end_pc) {
@@ -142,6 +148,75 @@ bool IsDataPushPei(const std::vector<uint8_t>& rom, int pc, int blk_end_pc) {
   return true;
 }
 
+bool OpcodeWritesX(uint8_t op) {
+  switch (op) {
+    case 0xA6: case 0xAE: case 0xB6: case 0xBE:  // LDX non-imm
+    case 0xAA: case 0xBA: case 0xBB: case 0xFA:  // TAX, TSX, TYX, PLX
+    case 0x44: case 0x54:                        // MVP, MVN
+    case 0x20: case 0x22: case 0xFC:             // JSR, JSL, JSR (abs,X)
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool OpcodeWritesY(uint8_t op) {
+  switch (op) {
+    case 0xA4: case 0xAC: case 0xB4: case 0xBC:  // LDY non-imm
+    case 0xA8: case 0x9B: case 0x7A:             // TAY, TXY, PLY
+    case 0x44: case 0x54:                        // MVP, MVN
+    case 0x20: case 0x22: case 0xFC:             // JSR, JSL, JSR (abs,X)
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool InstructionPreservesNZ(uint8_t op) {
+  switch (op) {
+    case 0x81: case 0x83: case 0x85: case 0x87: case 0x8D: case 0x8F:
+    case 0x91: case 0x92: case 0x93: case 0x95: case 0x97: case 0x99:
+    case 0x9D: case 0x9F:  // STA
+    case 0x86: case 0x8E: case 0x96:             // STX
+    case 0x84: case 0x8C: case 0x94:             // STY
+    case 0x64: case 0x74: case 0x9C: case 0x9E:  // STZ
+    case 0x48: case 0xDA: case 0x5A: case 0x0B:  // PHA, PHX, PHY, PHD
+    case 0x08: case 0x8B: case 0x4B:             // PHP, PHB, PHK
+    case 0xF4: case 0xD4: case 0x62:             // PEA, PEI, PER
+    case 0x18: case 0x38: case 0x58: case 0x78:  // CLC, SEC, CLI, SEI
+    case 0xB8: case 0xD8: case 0xF8:             // CLV, CLD, SED
+    case 0xEA: case 0x9A: case 0x1B: case 0xCB:  // NOP, TXS, TCS, WAI
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool InstructionModifiesC(uint8_t op) {
+  switch (op) {
+    case 0x18: case 0x38:                        // CLC, SEC
+    case 0x61: case 0x63: case 0x65: case 0x67: case 0x69: case 0x6D:
+    case 0x6F: case 0x71: case 0x72: case 0x73: case 0x75: case 0x77:
+    case 0x79: case 0x7D: case 0x7F:             // ADC
+    case 0xE1: case 0xE3: case 0xE5: case 0xE7: case 0xE9: case 0xED:
+    case 0xEF: case 0xF1: case 0xF2: case 0xF3: case 0xF5: case 0xF7:
+    case 0xF9: case 0xFD: case 0xFF:             // SBC
+    case 0xC1: case 0xC3: case 0xC5: case 0xC7: case 0xC9: case 0xCD:
+    case 0xCF: case 0xD1: case 0xD2: case 0xD3: case 0xD5: case 0xD7:
+    case 0xD9: case 0xDD: case 0xDF:             // CMP
+    case 0xE0: case 0xE4: case 0xEC:             // CPX
+    case 0xC0: case 0xC4: case 0xCC:             // CPY
+    case 0x06: case 0x0A: case 0x0E: case 0x16: case 0x1E:  // ASL
+    case 0x46: case 0x4A: case 0x4E: case 0x56: case 0x5E:  // LSR
+    case 0x26: case 0x2A: case 0x2E: case 0x36: case 0x3E:  // ROL
+    case 0x66: case 0x6A: case 0x6E: case 0x76: case 0x7E:  // ROR
+    case 0xC2: case 0xE2: case 0x28: case 0xFB:  // REP, SEP, PLP, XCE
+      return true;
+    default:
+      return false;
+  }
+}
+
 bool IsHookAddress(const std::vector<Hook>& hooks, uint32_t address) {
   // hooks.json uses the org address ($00 bank); written blocks use the
   // FastROM mirror ($80 bank). Compare without the mirror bit.
@@ -153,6 +228,108 @@ bool IsHookAddress(const std::vector<Hook>& hooks, uint32_t address) {
     }
   }
   return false;
+}
+
+// Per-routine M/X exit summary bitmask (relative to routine entry).
+constexpr uint8_t kOutcomeNone = 0x00;
+constexpr uint8_t kOutcomePreserved = 0x01;
+constexpr uint8_t kOutcomeSet8 = 0x02;
+constexpr uint8_t kOutcomeSet16 = 0x04;
+constexpr uint8_t kOutcomeUnknown = 0x08;
+
+struct RoutineMxSummary {
+  uint8_t m_outcomes = kOutcomeNone;
+  uint8_t x_outcomes = kOutcomeNone;
+};
+
+uint8_t NormalizeOutcome(uint8_t mask) {
+  if ((mask & kOutcomeUnknown) != 0 ||
+      ((mask & kOutcomeSet8) != 0 && (mask & kOutcomeSet16) != 0)) {
+    return kOutcomeUnknown;
+  }
+  return static_cast<uint8_t>(
+      mask & (kOutcomePreserved | kOutcomeSet8 | kOutcomeSet16));
+}
+
+// kOutcomeNone (unseen/external callee) and kOutcomePreserved have identical
+// call-site behavior; normalize both when checking whether a routine's
+// observable call-site effect changed.
+uint8_t NormalizeForEffect(uint8_t mask) {
+  uint8_t norm = NormalizeOutcome(mask);
+  return norm == kOutcomeNone ? kOutcomePreserved : norm;
+}
+
+bool SummaryEffectChanged(const RoutineMxSummary& before,
+                          const RoutineMxSummary& after) {
+  return NormalizeForEffect(before.m_outcomes) !=
+             NormalizeForEffect(after.m_outcomes) ||
+         NormalizeForEffect(before.x_outcomes) !=
+             NormalizeForEffect(after.x_outcomes);
+}
+
+// True when the routine's own return paths were seen and all agree
+// (preserved, set 8 or set 16). A hook-site contract forwarded to a shared
+// target must not override this for callers in other width contexts.
+bool OutcomeIsDefinite(uint8_t mask) {
+  uint8_t norm = NormalizeOutcome(mask);
+  return norm == kOutcomePreserved || norm == kOutcomeSet8 ||
+         norm == kOutcomeSet16;
+}
+
+uint8_t JoinOutcomes(uint8_t a, uint8_t b) {
+  return NormalizeOutcome(static_cast<uint8_t>(a | b));
+}
+
+uint8_t ComposeOutcomes(uint8_t first, uint8_t second) {
+  second = NormalizeOutcome(second);
+  if (second == kOutcomeNone || second == kOutcomePreserved) {
+    return NormalizeOutcome(first);
+  }
+  if (second == kOutcomeUnknown) {
+    return kOutcomeUnknown;
+  }
+  uint8_t out = kOutcomeNone;
+  if ((second & kOutcomePreserved) != 0) {
+    out = static_cast<uint8_t>(out | first);
+  }
+  if ((second & kOutcomeSet8) != 0) {
+    out = static_cast<uint8_t>(out | kOutcomeSet8);
+  }
+  if ((second & kOutcomeSet16) != 0) {
+    out = static_cast<uint8_t>(out | kOutcomeSet16);
+  }
+  return NormalizeOutcome(out);
+}
+
+void ApplyFlagSummary(uint8_t summary_outcome, int* width, bool* known,
+                      bool* is_explicit, uint8_t* path_outcomes) {
+  uint8_t eff = NormalizeOutcome(summary_outcome);
+  if (eff == kOutcomeNone || eff == kOutcomePreserved) {
+    return;
+  }
+  *path_outcomes = ComposeOutcomes(*path_outcomes, eff);
+  if (eff == kOutcomeSet8) {
+    *width = 1;
+    *known = true;
+    *is_explicit = true;
+  } else if (eff == kOutcomeSet16) {
+    *width = 2;
+    *known = true;
+    *is_explicit = true;
+  } else if (eff == (kOutcomePreserved | kOutcomeSet8)) {
+    if (!(*known && *width == 1)) {
+      *known = false;
+      *is_explicit = false;
+    }
+  } else if (eff == (kOutcomePreserved | kOutcomeSet16)) {
+    if (!(*known && *width == 2)) {
+      *known = false;
+      *is_explicit = false;
+    }
+  } else {
+    *known = false;
+    *is_explicit = false;
+  }
 }
 
 
@@ -1234,6 +1411,127 @@ LintResult RunLint(const AssembleResult& result, const LintOptions& options) {
 
   // Hook protected_size contract enforcement (Z3DK-4)
   std::vector<HookContract> all_contracts = ExtractHookContracts(result);
+  auto resolve_in_range = [](uint32_t addr, uint32_t range_start,
+                             uint32_t range_end) -> std::optional<uint32_t> {
+    if (addr >= range_start && addr < range_end) {
+      return addr;
+    }
+    uint32_t mirrored = addr ^ 0x800000u;
+    if (mirrored >= range_start && mirrored < range_end) {
+      return mirrored;
+    }
+    return std::nullopt;
+  };
+
+  auto matches_exact_start = [](uint32_t addr,
+                                uint32_t start) -> std::optional<uint32_t> {
+    if (addr == start) {
+      return addr;
+    }
+    uint32_t mirrored = addr ^ 0x800000u;
+    if (mirrored == start) {
+      return mirrored;
+    }
+    return std::nullopt;
+  };
+
+  struct HookRegionMatch {
+    uint32_t eff_hook = 0;
+    uint32_t region_start = 0;
+    uint32_t region_end = 0;
+  };
+  auto find_hook_write_region =
+      [&](const HookContract& contract) -> std::optional<HookRegionMatch> {
+    if (result.write_regions.empty()) {
+      return std::nullopt;
+    }
+    const WriteRegion* best_file_line = nullptr;
+    uint32_t best_file_line_addr = 0;
+    int best_line_delta = 0;
+    const WriteRegion* best_file_any = nullptr;
+    uint32_t best_file_any_addr = 0;
+    const WriteRegion* last_exact = nullptr;
+    uint32_t last_exact_addr = 0;
+
+    for (const auto& region : result.write_regions) {
+      if (region.num_bytes <= 0 || region.pc_offset < 0) {
+        continue;
+      }
+      auto eff = matches_exact_start(contract.address, region.snes_offset);
+      if (!eff.has_value()) {
+        continue;
+      }
+      last_exact = &region;
+      last_exact_addr = *eff;
+      if (!contract.filename.empty()) {
+        int matched_line = -1;
+        if (region.filename == contract.filename) {
+          matched_line = region.line;
+        } else if (region.macro_body_filename == contract.filename) {
+          matched_line = region.macro_body_line;
+        }
+        if (matched_line >= 0) {
+          best_file_any = &region;
+          best_file_any_addr = *eff;
+          if (matched_line >= contract.line) {
+            int delta = matched_line - contract.line;
+            if (!best_file_line || delta < best_line_delta) {
+              best_file_line = &region;
+              best_file_line_addr = *eff;
+              best_line_delta = delta;
+            }
+          }
+        }
+      }
+    }
+
+    const WriteRegion* chosen = nullptr;
+    uint32_t chosen_addr = 0;
+    if (best_file_line) {
+      chosen = best_file_line;
+      chosen_addr = best_file_line_addr;
+    } else if (best_file_any) {
+      chosen = best_file_any;
+      chosen_addr = best_file_any_addr;
+    } else if (last_exact) {
+      chosen = last_exact;
+      chosen_addr = last_exact_addr;
+    }
+
+    if (chosen) {
+      uint32_t reg_start = chosen->snes_offset;
+      uint32_t reg_end = reg_start + static_cast<uint32_t>(chosen->num_bytes);
+      return HookRegionMatch{chosen_addr, reg_start, reg_end};
+    }
+
+    const WriteRegion* containing = nullptr;
+    uint32_t containing_addr = 0;
+    for (const auto& region : result.write_regions) {
+      if (region.num_bytes <= 0 || region.pc_offset < 0) {
+        continue;
+      }
+      uint32_t reg_start = region.snes_offset;
+      uint32_t reg_end = reg_start + static_cast<uint32_t>(region.num_bytes);
+      auto eff = resolve_in_range(contract.address, reg_start, reg_end);
+      if (!eff.has_value()) {
+        continue;
+      }
+      if (!contract.filename.empty() && region.filename != contract.filename &&
+          region.macro_body_filename != contract.filename) {
+        continue;
+      }
+      containing = &region;
+      containing_addr = *eff;
+    }
+    if (containing) {
+      uint32_t reg_start = containing->snes_offset;
+      uint32_t reg_end =
+          reg_start + static_cast<uint32_t>(containing->num_bytes);
+      return HookRegionMatch{containing_addr, reg_start, reg_end};
+    }
+    return std::nullopt;
+  };
+
   if (options.check_hook_protected_size) {
     std::vector<HookContract> contracts = all_contracts;
     for (const auto& hook : options.known_hooks) {
@@ -1246,20 +1544,74 @@ LintResult RunLint(const AssembleResult& result, const LintOptions& options) {
       }
     }
 
-    auto resolve_in_block = [](uint32_t addr, uint32_t blk_start,
-                               uint32_t blk_end) -> std::optional<uint32_t> {
-      if (addr >= blk_start && addr < blk_end) {
-        return addr;
+    auto check_contract_span = [&](const HookContract& contract,
+                                   uint32_t eff_hook, uint32_t span_start,
+                                   uint32_t span_end) {
+      // If another distinct @hook contract starts at or after
+      // eff_hook + protected_size inside the same span, cap the end at that
+      // next hook so back-to-back hooks inside one org do not fail each other.
+      uint32_t capped_end = span_end;
+      uint32_t allowed_end =
+          eff_hook + static_cast<uint32_t>(contract.protected_size);
+      for (const auto& other : contracts) {
+        if (&other == &contract) {
+          continue;
+        }
+        auto eff_other = resolve_in_range(other.address, span_start, span_end);
+        if (eff_other.has_value() && *eff_other >= allowed_end &&
+            *eff_other < capped_end) {
+          capped_end = *eff_other;
+        }
       }
-      uint32_t mirrored = addr ^ 0x800000u;
-      if (mirrored >= blk_start && mirrored < blk_end) {
-        return mirrored;
+
+      uint32_t written = capped_end - eff_hook;
+      if (written > static_cast<uint32_t>(contract.protected_size)) {
+        uint32_t overflow =
+            written - static_cast<uint32_t>(contract.protected_size);
+        uint32_t limit_last =
+            contract.address + static_cast<uint32_t>(contract.protected_size) -
+            1;
+        char buf[256];
+        if (!contract.name.empty()) {
+          std::snprintf(
+              buf, sizeof(buf),
+              "Hook '%s' at $%06X wrote %u bytes, exceeding protected_size=%d "
+              "(overflow by %u byte(s) past $%06X)",
+              contract.name.c_str(), contract.address, written,
+              contract.protected_size, overflow, limit_last);
+        } else {
+          std::snprintf(
+              buf, sizeof(buf),
+              "Hook at $%06X wrote %u bytes, exceeding protected_size=%d "
+              "(overflow by %u byte(s) past $%06X)",
+              contract.address, written, contract.protected_size, overflow,
+              limit_last);
+        }
+        Diagnostic diag;
+        diag.severity = DiagnosticSeverity::kError;
+        diag.message = buf;
+        if (!contract.filename.empty()) {
+          diag.filename = contract.filename;
+          diag.line = contract.line;
+          diag.column = 1;
+          out.diagnostics.push_back(std::move(diag));
+        } else {
+          AddDiagnostic(&out, DiagnosticSeverity::kError, buf, contract.address,
+                        sources);
+        }
       }
-      return std::nullopt;
     };
 
     for (const auto& contract : contracts) {
       if (contract.protected_size <= 0) {
+        continue;
+      }
+      if (!result.write_regions.empty()) {
+        auto match = find_hook_write_region(contract);
+        if (match.has_value()) {
+          check_contract_span(contract, match->eff_hook, match->region_start,
+                              match->region_end);
+        }
         continue;
       }
       for (const auto& block : result.written_blocks) {
@@ -1268,58 +1620,11 @@ LintResult RunLint(const AssembleResult& result, const LintOptions& options) {
         }
         uint32_t blk_start = static_cast<uint32_t>(block.snes_offset);
         uint32_t blk_end = blk_start + static_cast<uint32_t>(block.num_bytes);
-        auto eff_hook = resolve_in_block(contract.address, blk_start, blk_end);
+        auto eff_hook = resolve_in_range(contract.address, blk_start, blk_end);
         if (!eff_hook.has_value()) {
           continue;
         }
-
-        // If another distinct @hook contract starts at or after eff_hook + protected_size
-        // inside the same merged written block, cap the block end at that next hook so
-        // adjacent back-to-back hooks do not falsely fail each other.
-        uint32_t capped_end = blk_end;
-        uint32_t allowed_end = *eff_hook + static_cast<uint32_t>(contract.protected_size);
-        for (const auto& other : contracts) {
-          if (&other == &contract) {
-            continue;
-          }
-          auto eff_other = resolve_in_block(other.address, blk_start, blk_end);
-          if (eff_other.has_value() && *eff_other >= allowed_end && *eff_other < capped_end) {
-            capped_end = *eff_other;
-          }
-        }
-
-        uint32_t written = capped_end - *eff_hook;
-        if (written > static_cast<uint32_t>(contract.protected_size)) {
-          uint32_t overflow = written - static_cast<uint32_t>(contract.protected_size);
-          uint32_t limit_last = contract.address + static_cast<uint32_t>(contract.protected_size) - 1;
-          char buf[256];
-          if (!contract.name.empty()) {
-            std::snprintf(
-                buf, sizeof(buf),
-                "Hook '%s' at $%06X wrote %u bytes, exceeding protected_size=%d "
-                "(overflow by %u byte(s) past $%06X)",
-                contract.name.c_str(), contract.address, written,
-                contract.protected_size, overflow, limit_last);
-          } else {
-            std::snprintf(
-                buf, sizeof(buf),
-                "Hook at $%06X wrote %u bytes, exceeding protected_size=%d "
-                "(overflow by %u byte(s) past $%06X)",
-                contract.address, written, contract.protected_size, overflow,
-                limit_last);
-          }
-          Diagnostic diag;
-          diag.severity = DiagnosticSeverity::kError;
-          diag.message = buf;
-          if (!contract.filename.empty()) {
-            diag.filename = contract.filename;
-            diag.line = contract.line;
-            diag.column = 1;
-            out.diagnostics.push_back(std::move(diag));
-          } else {
-            AddDiagnostic(&out, DiagnosticSeverity::kError, buf, contract.address, sources);
-          }
-        }
+        check_contract_span(contract, *eff_hook, blk_start, blk_end);
         break;
       }
     }
@@ -1410,8 +1715,12 @@ LintResult RunLint(const AssembleResult& result, const LintOptions& options) {
   };
 
   std::unordered_set<std::string> emitted_diag_keys;
+  bool emit_cfg_diagnostics = false;
   auto emit_unique_diag = [&](DiagnosticSeverity severity,
                               const std::string& message, uint32_t address) {
+    if (!emit_cfg_diagnostics) {
+      return;
+    }
     std::string key = std::to_string(static_cast<int>(severity)) + ":" +
                       std::to_string(address) + ":" + message;
     if (!emitted_diag_keys.insert(key).second) {
@@ -1421,9 +1730,16 @@ LintResult RunLint(const AssembleResult& result, const LintOptions& options) {
   };
 
   // Map resolved code addresses to their @hook contracts (including JSL/JML/JSR/JMP targets).
-  std::unordered_map<uint32_t, const HookContract*> contract_by_addr;
+  struct BoundHookContract {
+    const HookContract* contract = nullptr;
+    bool check_exit = true;
+    bool is_stub = false;
+  };
+  std::unordered_map<uint32_t, BoundHookContract> contract_by_addr;
+  std::unordered_map<uint32_t, const HookContract*> contract_by_raw_addr;
   std::deque<uint32_t> routine_queue;
   std::unordered_set<uint32_t> queued_routines;
+  std::vector<uint32_t> discovered_routines;
   auto enqueue_routine = [&](uint32_t addr) {
     uint32_t resolved = 0;
     if (!find_code_block(addr, &resolved)) {
@@ -1431,8 +1747,20 @@ LintResult RunLint(const AssembleResult& result, const LintOptions& options) {
     }
     if (queued_routines.insert(resolved).second) {
       routine_queue.push_back(resolved);
+      discovered_routines.push_back(resolved);
     }
   };
+
+  for (const auto& contract : all_contracts) {
+    contract_by_raw_addr[contract.address] = &contract;
+    uint32_t resolved = 0;
+    const WrittenBlock* blk = find_code_block(contract.address, &resolved);
+    if (!blk) {
+      continue;
+    }
+    contract_by_addr[resolved] = {&contract, true, true};
+    enqueue_routine(resolved);
+  }
 
   for (const auto& contract : all_contracts) {
     uint32_t resolved = 0;
@@ -1440,12 +1768,11 @@ LintResult RunLint(const AssembleResult& result, const LintOptions& options) {
     if (!blk) {
       continue;
     }
-    contract_by_addr[resolved] = &contract;
-    enqueue_routine(resolved);
 
     int pc = blk->pc_offset +
              static_cast<int>(resolved - static_cast<uint32_t>(blk->snes_offset));
-    int blk_end_pc = blk->pc_offset + blk->num_bytes;
+    int blk_end_pc = std::min(blk->pc_offset + blk->num_bytes,
+                              static_cast<int>(result.rom_data.size()));
     if (pc >= 0 && pc < blk_end_pc) {
       uint8_t op = result.rom_data[pc];
       uint32_t target = 0;
@@ -1462,10 +1789,57 @@ LintResult RunLint(const AssembleResult& result, const LintOptions& options) {
         has_target = true;
       }
       if (has_target) {
+        bool callee_check_exit = true;
+        if (op == 0x22 && (contract.kind.empty() || contract.kind == "jsl")) {
+          // When a kind=jsl stub executes non-NOP instructions after the JSL
+          // inside its own org/write region (e.g. `JSL Callee : SEP #$20 : RTS`),
+          // the stub controls the hook's exit width rather than the callee's RTL.
+          int stub_end_pc = blk_end_pc;
+          if (!result.write_regions.empty()) {
+            auto match = find_hook_write_region(contract);
+            if (match.has_value()) {
+              uint32_t reg_rem = match->region_end - match->eff_hook;
+              int reg_end_pc = pc + static_cast<int>(reg_rem);
+              if (reg_end_pc < stub_end_pc) {
+                stub_end_pc = reg_end_pc;
+              }
+            }
+          }
+          uint32_t stub_snes_end =
+              resolved + static_cast<uint32_t>(std::max(0, stub_end_pc - pc));
+          for (const auto& other : all_contracts) {
+            if (&other == &contract) {
+              continue;
+            }
+            auto eff_other =
+                resolve_in_range(other.address, resolved, stub_snes_end);
+            if (eff_other.has_value() && *eff_other > resolved) {
+              int other_pc = pc + static_cast<int>(*eff_other - resolved);
+              if (other_pc < stub_end_pc) {
+                stub_end_pc = other_pc;
+              }
+            }
+          }
+          bool has_post_call_code = false;
+          for (int p = pc + 4; p < stub_end_pc; ++p) {
+            if (result.rom_data[static_cast<size_t>(p)] != 0xEA) {
+              has_post_call_code = true;
+              break;
+            }
+          }
+          if (has_post_call_code) {
+            callee_check_exit = false;
+          }
+        }
         uint32_t target_resolved = 0;
         if (find_code_block(target, &target_resolved)) {
-          if (contract_by_addr.find(target_resolved) == contract_by_addr.end()) {
-            contract_by_addr[target_resolved] = &contract;
+          auto it = contract_by_addr.find(target_resolved);
+          if (it == contract_by_addr.end()) {
+            contract_by_addr[target_resolved] = {&contract, callee_check_exit,
+                                                 false};
+          } else if (!it->second.is_stub && !it->second.check_exit &&
+                     callee_check_exit) {
+            it->second = {&contract, true, false};
           }
           enqueue_routine(target_resolved);
         }
@@ -1483,6 +1857,7 @@ LintResult RunLint(const AssembleResult& result, const LintOptions& options) {
     char reg = '?';
     int width_bytes = 1;
     uint32_t addr = 0;
+    bool width_explicit = true;  // false: PHA/PHX/PHY at a default (non-explicit) width
   };
 
   struct CfgState {
@@ -1492,12 +1867,19 @@ LintResult RunLint(const AssembleResult& result, const LintOptions& options) {
     bool x_known = true;
     bool m_explicit = false;
     bool x_explicit = false;
+    uint8_t m_exit_outcomes = kOutcomePreserved;
+    uint8_t x_exit_outcomes = kOutcomePreserved;
     std::vector<PushEntry> stack;
     int phb_pushes = 0;
     int phk_pushes = 0;
     int plb_pulls = 0;
     std::vector<std::pair<int, int>> saved_mx;
     std::vector<std::pair<bool, bool>> saved_mx_explicit;
+    std::vector<std::pair<uint8_t, uint8_t>> saved_mx_outcomes;
+    bool x_val_known = false;
+    uint16_t x_val = 0;
+    bool y_val_known = false;
+    uint16_t y_val = 0;
   };
 
   struct CallEdge {
@@ -1509,12 +1891,82 @@ LintResult RunLint(const AssembleResult& result, const LintOptions& options) {
   std::unordered_set<int> globally_visited_pcs;
   std::unordered_map<uint32_t, std::set<std::string>> routine_returns;
   std::vector<CallEdge> call_edges;
+  std::unordered_map<uint32_t, RoutineMxSummary> routine_summaries;
+  std::unordered_map<uint32_t, std::unordered_set<uint32_t>> callers_of;
+  std::deque<uint32_t> dirty_queue;
+  std::unordered_set<uint32_t> in_dirty_queue;
+  std::unordered_map<uint32_t, int> summary_reanalyses;
+  constexpr int kMaxSummaryReanalyses = 8;
 
-  auto analyze_routine = [&](uint32_t routine_start) {
+  auto find_callee_contract = [&](uint32_t target_snes, bool has_resolved,
+                                  uint32_t target_resolved)
+      -> const HookContract* {
+    if (has_resolved) {
+      auto it = contract_by_addr.find(target_resolved);
+      if (it != contract_by_addr.end()) {
+        return it->second.check_exit ? it->second.contract : nullptr;
+      }
+    }
+    auto raw_it = contract_by_raw_addr.find(target_snes);
+    if (raw_it != contract_by_raw_addr.end()) {
+      return raw_it->second;
+    }
+    auto mir_it = contract_by_raw_addr.find(target_snes ^ 0x800000u);
+    if (mir_it != contract_by_raw_addr.end()) {
+      return mir_it->second;
+    }
+    return nullptr;
+  };
+
+  auto effective_summary = [&](uint32_t target_snes) -> RoutineMxSummary {
+    RoutineMxSummary summary;
+    uint32_t target_resolved = 0;
+    bool has_resolved = find_code_block(target_snes, &target_resolved) != nullptr;
+    if (has_resolved) {
+      auto it = routine_summaries.find(target_resolved);
+      if (it != routine_summaries.end()) {
+        summary = it->second;
+      }
+    }
+    const HookContract* callee_contract =
+        find_callee_contract(target_snes, has_resolved, target_resolved);
+    if (callee_contract && !callee_contract->skip_abi.value_or(false)) {
+      if (callee_contract->expected_exit_m.has_value() &&
+          !OutcomeIsDefinite(summary.m_outcomes)) {
+        summary.m_outcomes = (*callee_contract->expected_exit_m == 16)
+                                 ? kOutcomeSet16
+                                 : kOutcomeSet8;
+      }
+      if (callee_contract->expected_exit_x.has_value() &&
+          !OutcomeIsDefinite(summary.x_outcomes)) {
+        summary.x_outcomes = (*callee_contract->expected_exit_x == 16)
+                                 ? kOutcomeSet16
+                                 : kOutcomeSet8;
+      }
+    }
+    return summary;
+  };
+
+  auto mark_callers_dirty = [&](uint32_t callee_resolved) {
+    auto it = callers_of.find(callee_resolved);
+    if (it == callers_of.end()) {
+      return;
+    }
+    for (uint32_t caller : it->second) {
+      if (summary_reanalyses[caller] < kMaxSummaryReanalyses &&
+          in_dirty_queue.insert(caller).second) {
+        dirty_queue.push_back(caller);
+      }
+    }
+  };
+
+  auto analyze_routine = [&](uint32_t routine_start, bool update_summary) {
     const HookContract* contract = nullptr;
+    bool check_contract_exit = true;
     auto c_it = contract_by_addr.find(routine_start);
     if (c_it != contract_by_addr.end()) {
-      contract = c_it->second;
+      contract = c_it->second.contract;
+      check_contract_exit = c_it->second.check_exit;
     }
 
     bool routine_is_hook =
@@ -1526,6 +1978,8 @@ LintResult RunLint(const AssembleResult& result, const LintOptions& options) {
     init.x_width = std::max(1, options.default_x_width_bytes);
     init.m_known = options.default_m_width_bytes > 0;
     init.x_known = options.default_x_width_bytes > 0;
+    init.m_explicit = options.default_m_explicit && init.m_known;
+    init.x_explicit = options.default_x_explicit && init.x_known;
 
     if (contract && !contract->skip_abi.value_or(false)) {
       if (contract->expected_m.has_value()) {
@@ -1541,13 +1995,312 @@ LintResult RunLint(const AssembleResult& result, const LintOptions& options) {
     }
 
     using VisitKey =
-        std::tuple<int, int, int, bool, bool, bool, bool, size_t, int>;
+        std::tuple<int, int, int, bool, bool, bool, bool, uint8_t, uint8_t,
+                   size_t, int>;
     std::set<VisitKey> visited;
     std::deque<std::pair<uint32_t, CfgState>> worklist;
     worklist.emplace_back(routine_start, std::move(init));
+    RoutineMxSummary observed_summary;
 
     const int kMaxRoutineSteps = 2048;
     int steps = 0;
+
+    auto apply_stack_pull = [&](CfgState* st, uint8_t pull_op,
+                                const char* mnemonic, uint32_t pull_snes,
+                                int pull_width, bool pull_explicit) {
+      if (st->stack.empty()) {
+        char buf[128];
+        std::snprintf(buf, sizeof(buf),
+                      "Stack underflow: more pulls than pushes at $%06X",
+                      pull_snes);
+        emit_unique_diag(DiagnosticSeverity::kWarning, buf, pull_snes);
+        return;
+      }
+      PushEntry top = st->stack.back();
+      st->stack.pop_back();
+      if (top.width_bytes != pull_width) {
+        if (top.width_explicit && pull_explicit) {
+          char buf[160];
+          std::snprintf(
+              buf, sizeof(buf),
+              "Stack width mismatch at %s ($%06X): pushed %d-bit at $%06X "
+              "but pulled %d-bit",
+              mnemonic, pull_snes, top.width_bytes * 8, top.addr,
+              pull_width * 8);
+          emit_unique_diag(DiagnosticSeverity::kError, buf, pull_snes);
+        }
+      } else if (pull_op == 0x68) {
+        // `PHK : PLA` and `PHB : PLA` consume the bank push into A without
+        // a matching `PLB` only when the widths match (8-bit PLA).
+        if (top.reg == 'K' && st->phk_pushes > 0) {
+          st->phk_pushes--;
+        } else if (top.reg == 'B' && st->phb_pushes > 0) {
+          st->phb_pushes--;
+        }
+      }
+    };
+
+    auto try_fast_forward_counted_loop = [&](uint32_t loop_head_snes,
+                                             uint32_t branch_snes,
+                                             uint8_t branch_op,
+                                             const WrittenBlock* loop_blk,
+                                             int loop_m_width,
+                                             int loop_x_width,
+                                             CfgState* st) -> bool {
+      uint32_t blk_start = static_cast<uint32_t>(loop_blk->snes_offset);
+      uint32_t blk_end = blk_start + static_cast<uint32_t>(loop_blk->num_bytes);
+      if (loop_head_snes < blk_start || loop_head_snes >= branch_snes ||
+          branch_snes >= blk_end) {
+        return false;
+      }
+      int loop_head_pc =
+          loop_blk->pc_offset + static_cast<int>(loop_head_snes - blk_start);
+      int branch_pc =
+          loop_blk->pc_offset + static_cast<int>(branch_snes - blk_start);
+      int loop_blk_end_pc = loop_blk->pc_offset + loop_blk->num_bytes;
+      if (loop_head_pc < 0 ||
+          branch_pc > static_cast<int>(result.rom_data.size())) {
+        return false;
+      }
+      if (!st->x_known) {
+        return false;
+      }
+      uint16_t x_mask = (loop_x_width == 2) ? 0xFFFFu : 0x00FFu;
+
+      struct LoopStackOp {
+        bool is_push = false;
+        uint8_t opcode = 0;
+        char reg = '?';
+        int width_bytes = 1;
+        uint32_t snes = 0;
+        const char* mnemonic = "";
+        bool width_explicit = true;
+      };
+      std::vector<LoopStackOp> body_ops;
+
+      enum class FlagSrc { kNone, kXVal, kYVal, kXCmp, kYCmp };
+      FlagSrc n_src = FlagSrc::kNone;
+      FlagSrc z_src = FlagSrc::kNone;
+      FlagSrc c_src = FlagSrc::kNone;
+      uint16_t cpx_imm = 0;
+      uint16_t cpy_imm = 0;
+      int delta_x = 0;
+      int delta_y = 0;
+      bool x_clobbered = false;
+      bool y_clobbered = false;
+
+      int scan_pc = loop_head_pc;
+      while (scan_pc < branch_pc) {
+        if (globally_visited_pcs.count(scan_pc) == 0) {
+          return false;
+        }
+        uint8_t bop = result.rom_data[scan_pc];
+        const OpcodeInfo& binfo = GetOpcodeInfo(bop);
+        std::string_view bmn(binfo.mnemonic);
+        uint32_t scan_snes =
+            blk_start + static_cast<uint32_t>(scan_pc - loop_blk->pc_offset);
+        int bstep = 1 + OperandSizeBytes(binfo.mode, loop_m_width, loop_x_width);
+        if (IsImmediateMMode(binfo.mode) || IsImmediateXMode(binfo.mode)) {
+          int actual = emitted_inst_size(scan_snes, blk_end);
+          if ((actual == 2 || actual == 3) && actual != bstep) {
+            return false;
+          }
+        }
+        if (scan_pc + bstep > branch_pc) {
+          return false;
+        }
+        // Require a straight-line single-block body without width/bank/CF changes.
+        if (IsRelativeMode(binfo.mode) || IsReturnMnemonic(bmn) ||
+            bop == 0x4C || bop == 0x5C || bop == 0x6C || bop == 0x7C ||
+            bop == 0xDC || bop == 0x20 || bop == 0x22 || bop == 0xFC ||
+            bop == 0x00 || bop == 0x02 || bop == 0xDB || bop == 0xCB ||
+            bop == 0xC2 || bop == 0xE2 || bop == 0xFB || bop == 0x08 ||
+            bop == 0x28 || bop == 0x8B || bop == 0x4B || bop == 0xAB ||
+            bop == 0xF4 || bop == 0x62 || bop == 0x44 || bop == 0x54) {
+          return false;
+        }
+        if (options.warn_stack_balance) {
+          bool loop_m_exp = st->m_known && st->m_explicit;
+          bool loop_x_exp = st->x_known && st->x_explicit;
+          if (bop == 0x48) {
+            body_ops.push_back({true, bop, 'A', loop_m_width, scan_snes, binfo.mnemonic, loop_m_exp});
+          } else if (bop == 0xDA) {
+            body_ops.push_back({true, bop, 'X', loop_x_width, scan_snes, binfo.mnemonic, loop_x_exp});
+          } else if (bop == 0x5A) {
+            body_ops.push_back({true, bop, 'Y', loop_x_width, scan_snes, binfo.mnemonic, loop_x_exp});
+          } else if (bop == 0x0B) {
+            body_ops.push_back({true, bop, 'D', 2, scan_snes, binfo.mnemonic, true});
+          } else if (bop == 0xD4 &&
+                     IsDataPushPei(result.rom_data, scan_pc, loop_blk_end_pc)) {
+            body_ops.push_back({true, bop, 'I', 2, scan_snes, binfo.mnemonic, true});
+          } else if (bop == 0x68) {
+            body_ops.push_back({false, bop, 'A', loop_m_width, scan_snes, binfo.mnemonic, loop_m_exp});
+          } else if (bop == 0xFA) {
+            body_ops.push_back({false, bop, 'X', loop_x_width, scan_snes, binfo.mnemonic, loop_x_exp});
+          } else if (bop == 0x7A) {
+            body_ops.push_back({false, bop, 'Y', loop_x_width, scan_snes, binfo.mnemonic, loop_x_exp});
+          } else if (bop == 0x2B) {
+            body_ops.push_back({false, bop, 'D', 2, scan_snes, binfo.mnemonic, true});
+          }
+        }
+        if (bop == 0xE8) {  // INX
+          ++delta_x;
+          n_src = FlagSrc::kXVal;
+          z_src = FlagSrc::kXVal;
+          if (c_src == FlagSrc::kXCmp) c_src = FlagSrc::kNone;
+        } else if (bop == 0xCA) {  // DEX
+          --delta_x;
+          n_src = FlagSrc::kXVal;
+          z_src = FlagSrc::kXVal;
+          if (c_src == FlagSrc::kXCmp) c_src = FlagSrc::kNone;
+        } else if (bop == 0xC8) {  // INY
+          ++delta_y;
+          n_src = FlagSrc::kYVal;
+          z_src = FlagSrc::kYVal;
+          if (c_src == FlagSrc::kYCmp) c_src = FlagSrc::kNone;
+        } else if (bop == 0x88) {  // DEY
+          --delta_y;
+          n_src = FlagSrc::kYVal;
+          z_src = FlagSrc::kYVal;
+          if (c_src == FlagSrc::kYCmp) c_src = FlagSrc::kNone;
+        } else if (bop == 0xE0) {  // CPX #imm
+          uint16_t imm = result.rom_data[scan_pc + 1];
+          if (loop_x_width == 2) {
+            imm = static_cast<uint16_t>(
+                imm | (static_cast<uint16_t>(result.rom_data[scan_pc + 2]) << 8));
+          }
+          cpx_imm = static_cast<uint16_t>(imm & x_mask);
+          n_src = FlagSrc::kXCmp;
+          z_src = FlagSrc::kXCmp;
+          c_src = FlagSrc::kXCmp;
+        } else if (bop == 0xC0) {  // CPY #imm
+          uint16_t imm = result.rom_data[scan_pc + 1];
+          if (loop_x_width == 2) {
+            imm = static_cast<uint16_t>(
+                imm | (static_cast<uint16_t>(result.rom_data[scan_pc + 2]) << 8));
+          }
+          cpy_imm = static_cast<uint16_t>(imm & x_mask);
+          n_src = FlagSrc::kYCmp;
+          z_src = FlagSrc::kYCmp;
+          c_src = FlagSrc::kYCmp;
+        } else {
+          if (bop == 0xA2 || OpcodeWritesX(bop)) {
+            x_clobbered = true;
+            if (n_src == FlagSrc::kXVal || n_src == FlagSrc::kXCmp) n_src = FlagSrc::kNone;
+            if (z_src == FlagSrc::kXVal || z_src == FlagSrc::kXCmp) z_src = FlagSrc::kNone;
+            if (c_src == FlagSrc::kXCmp) c_src = FlagSrc::kNone;
+          }
+          if (bop == 0xA0 || OpcodeWritesY(bop)) {
+            y_clobbered = true;
+            if (n_src == FlagSrc::kYVal || n_src == FlagSrc::kYCmp) n_src = FlagSrc::kNone;
+            if (z_src == FlagSrc::kYVal || z_src == FlagSrc::kYCmp) z_src = FlagSrc::kNone;
+            if (c_src == FlagSrc::kYCmp) c_src = FlagSrc::kNone;
+          }
+          if (!InstructionPreservesNZ(bop)) {
+            n_src = FlagSrc::kNone;
+            z_src = FlagSrc::kNone;
+          }
+          if (InstructionModifiesC(bop)) {
+            c_src = FlagSrc::kNone;
+          }
+        }
+        scan_pc += bstep;
+      }
+      if (scan_pc != branch_pc) {
+        return false;
+      }
+
+      FlagSrc src = FlagSrc::kNone;
+      if (branch_op == 0xD0 || branch_op == 0xF0) {
+        src = z_src;
+      } else if (branch_op == 0x10 || branch_op == 0x30) {
+        src = n_src;
+      } else if (branch_op == 0x90 || branch_op == 0xB0) {
+        src = c_src;
+      } else {
+        return false;
+      }
+      if (src == FlagSrc::kNone) {
+        return false;
+      }
+
+      bool use_x = (src == FlagSrc::kXVal || src == FlagSrc::kXCmp);
+      bool is_cmp = (src == FlagSrc::kXCmp || src == FlagSrc::kYCmp);
+      if (use_x) {
+        if (x_clobbered || !st->x_val_known) return false;
+      } else {
+        if (y_clobbered || !st->y_val_known) return false;
+      }
+      int delta = use_x ? delta_x : delta_y;
+      uint16_t cmp_imm = use_x ? cpx_imm : cpy_imm;
+      uint16_t sign_bit = (loop_x_width == 2) ? 0x8000u : 0x0080u;
+
+      auto branch_taken = [&](uint16_t val) -> bool {
+        if (!is_cmp) {
+          if (branch_op == 0xD0) return val != 0;
+          if (branch_op == 0xF0) return val == 0;
+          if (branch_op == 0x10) return (val & sign_bit) == 0;
+          if (branch_op == 0x30) return (val & sign_bit) != 0;
+          return false;
+        }
+        uint16_t diff = static_cast<uint16_t>(
+            (static_cast<uint32_t>(val) - static_cast<uint32_t>(cmp_imm)) &
+            x_mask);
+        if (branch_op == 0xD0) return val != cmp_imm;
+        if (branch_op == 0xF0) return val == cmp_imm;
+        if (branch_op == 0x10) return (diff & sign_bit) == 0;
+        if (branch_op == 0x30) return (diff & sign_bit) != 0;
+        if (branch_op == 0x90) return val < cmp_imm;
+        if (branch_op == 0xB0) return val >= cmp_imm;
+        return false;
+      };
+
+      uint16_t cur = use_x ? st->x_val : st->y_val;
+      if (delta == 0 && branch_taken(cur)) {
+        return false;
+      }
+      int max_rem = body_ops.empty() ? (loop_x_width == 2 ? 65536 : 256) : 256;
+      int rem = 0;
+      while (branch_taken(cur)) {
+        if (rem >= max_rem) {
+          return false;
+        }
+        ++rem;
+        cur = static_cast<uint16_t>(
+            (static_cast<uint32_t>(cur) + static_cast<uint32_t>(delta)) &
+            x_mask);
+      }
+
+      if (!body_ops.empty()) {
+        for (int iter = 0; iter < rem; ++iter) {
+          for (const auto& stack_op : body_ops) {
+            if (stack_op.is_push) {
+              st->stack.push_back({stack_op.reg, stack_op.width_bytes,
+                                   stack_op.snes, stack_op.width_explicit});
+            } else {
+              apply_stack_pull(st, stack_op.opcode, stack_op.mnemonic,
+                               stack_op.snes, stack_op.width_bytes,
+                               stack_op.width_explicit);
+            }
+          }
+        }
+      }
+
+      if (use_x) {
+        st->x_val = cur;
+        st->x_val_known = true;
+        if (y_clobbered || (delta_y != 0 && rem > 0)) {
+          st->y_val_known = false;
+        }
+      } else {
+        st->y_val = cur;
+        st->y_val_known = true;
+        if (x_clobbered || (delta_x != 0 && rem > 0)) {
+          st->x_val_known = false;
+        }
+      }
+      return true;
+    };
 
     while (!worklist.empty() && steps < kMaxRoutineSteps) {
       uint32_t snes = worklist.front().first;
@@ -1572,11 +2325,21 @@ LintResult RunLint(const AssembleResult& result, const LintOptions& options) {
             state.m_width = override.m_width;
             state.m_known = true;
             state.m_explicit = true;
+            if (snes != routine_start) {
+              state.m_exit_outcomes =
+                  (override.m_width == 2) ? kOutcomeSet16 : kOutcomeSet8;
+            }
           }
           if (override.x_width > 0) {
             state.x_width = override.x_width;
             state.x_known = true;
             state.x_explicit = true;
+            if (snes != routine_start) {
+              state.x_exit_outcomes =
+                  (override.x_width == 2) ? kOutcomeSet16 : kOutcomeSet8;
+            }
+            state.x_val_known = false;
+            state.y_val_known = false;
           }
         }
       }
@@ -1584,6 +2347,7 @@ LintResult RunLint(const AssembleResult& result, const LintOptions& options) {
       int bank_net = state.phb_pushes + state.phk_pushes - state.plb_pulls;
       VisitKey vkey{pc, state.m_width, state.x_width, state.m_known,
                     state.x_known, state.m_explicit, state.x_explicit,
+                    state.m_exit_outcomes, state.x_exit_outcomes,
                     state.stack.size(), bank_net};
       if (!visited.insert(vkey).second) {
         continue;
@@ -1683,11 +2447,11 @@ LintResult RunLint(const AssembleResult& result, const LintOptions& options) {
       // Width-aware stack & PHB/PHK/PER/PLB tracking
       if (options.warn_stack_balance) {
         if (opcode == 0x48) {  // PHA
-          state.stack.push_back({'A', m_width, snes});
+          state.stack.push_back({'A', m_width, snes, state.m_known && state.m_explicit});
         } else if (opcode == 0xDA) {  // PHX
-          state.stack.push_back({'X', x_width, snes});
+          state.stack.push_back({'X', x_width, snes, state.x_known && state.x_explicit});
         } else if (opcode == 0x5A) {  // PHY
-          state.stack.push_back({'Y', x_width, snes});
+          state.stack.push_back({'Y', x_width, snes, state.x_known && state.x_explicit});
         } else if (opcode == 0x8B) {  // PHB
           state.phb_pushes++;
           state.stack.push_back({'B', 1, snes});
@@ -1708,8 +2472,8 @@ LintResult RunLint(const AssembleResult& result, const LintOptions& options) {
           state.stack.push_back({'P', 1, snes});
           state.saved_mx.emplace_back(state.m_known ? state.m_width : 0,
                                       state.x_known ? state.x_width : 0);
-        } else if (opcode == 0xF4) {  // PEA abs (always pushes 2 bytes)
-          if (IsValueLoadPea(result.rom_data, pc, blk_end_pc)) {
+        } else if (opcode == 0xF4 || opcode == 0x62) {  // PEA / PER (2 bytes)
+          if (IsValueLoadPeaOrPer(result.rom_data, pc, blk_end_pc)) {
             state.stack.push_back({'E', 2, snes});
           }
         } else if (opcode == 0xD4) {  // PEI (dp) (always pushes 2 bytes)
@@ -1717,7 +2481,7 @@ LintResult RunLint(const AssembleResult& result, const LintOptions& options) {
             state.stack.push_back({'I', 2, snes});
           }
         } else if (opcode == 0xAB && !state.stack.empty() &&
-                   state.stack.back().reg == 'E') {  // PLB from PEA
+                   state.stack.back().reg == 'E') {  // PLB from PEA/PER
           if (state.stack.back().width_bytes > 1) {
             state.stack.back().width_bytes--;
           } else {
@@ -1731,31 +2495,25 @@ LintResult RunLint(const AssembleResult& result, const LintOptions& options) {
           else if (opcode == 0x2B) pull_width = 2;        // PLD
           else if (opcode == 0xAB) {                      // PLB
             pull_width = 1;
-            state.plb_pulls++;
+            // `PHA/PHX/PHY : PLB` loads DBR from a register value; it does not
+            // restore a PHB/PHK push, so it does not count as a bank pull.
+            const bool value_load_plb =
+                !state.stack.empty() && (state.stack.back().reg == 'A' ||
+                                         state.stack.back().reg == 'X' ||
+                                         state.stack.back().reg == 'Y');
+            if (!value_load_plb) state.plb_pulls++;
           } else if (opcode == 0x28) {                    // PLP
             pull_width = 1;
           }
 
-          if (state.stack.empty()) {
-            char buf[128];
-            std::snprintf(buf, sizeof(buf),
-                          "Stack underflow: more pulls than pushes at $%06X",
-                          snes);
-            emit_unique_diag(DiagnosticSeverity::kWarning, buf, snes);
-          } else {
-            PushEntry top = state.stack.back();
-            state.stack.pop_back();
-            if (top.width_bytes != pull_width) {
-              char buf[160];
-              std::snprintf(
-                  buf, sizeof(buf),
-                  "Stack width mismatch at %s ($%06X): pushed %d-bit at $%06X "
-                  "but pulled %d-bit",
-                  info.mnemonic, snes, top.width_bytes * 8, top.addr,
-                  pull_width * 8);
-              emit_unique_diag(DiagnosticSeverity::kError, buf, snes);
-            }
+          bool pull_explicit = true;
+          if (opcode == 0x68) {
+            pull_explicit = state.m_known && state.m_explicit;
+          } else if (opcode == 0xFA || opcode == 0x7A) {
+            pull_explicit = state.x_known && state.x_explicit;
           }
+          apply_stack_pull(&state, opcode, info.mnemonic, snes, pull_width,
+                           pull_explicit);
         }
       }
 
@@ -1766,11 +2524,15 @@ LintResult RunLint(const AssembleResult& result, const LintOptions& options) {
           state.m_width = 2;
           state.m_known = true;
           state.m_explicit = true;
+          state.m_exit_outcomes = kOutcomeSet16;
         }
         if (mask & 0x10) {
           state.x_width = 2;
           state.x_known = true;
           state.x_explicit = true;
+          state.x_exit_outcomes = kOutcomeSet16;
+          state.x_val_known = false;
+          state.y_val_known = false;
         }
       } else if (opcode == 0xE2 && operand_size == 1) {  // SEP
         uint8_t mask = result.rom_data[pc + 1];
@@ -1778,15 +2540,21 @@ LintResult RunLint(const AssembleResult& result, const LintOptions& options) {
           state.m_width = 1;
           state.m_known = true;
           state.m_explicit = true;
+          state.m_exit_outcomes = kOutcomeSet8;
         }
         if (mask & 0x10) {
           state.x_width = 1;
           state.x_known = true;
           state.x_explicit = true;
+          state.x_exit_outcomes = kOutcomeSet8;
+          state.x_val_known = false;
+          state.y_val_known = false;
         }
       } else if (opcode == 0x08 && options.warn_stack_balance) {  // PHP
         state.saved_mx_explicit.emplace_back(state.m_explicit,
                                              state.x_explicit);
+        state.saved_mx_outcomes.emplace_back(state.m_exit_outcomes,
+                                             state.x_exit_outcomes);
       } else if (opcode == 0x28) {  // PLP
         if (!state.saved_mx.empty()) {
           auto saved = state.saved_mx.back();
@@ -1795,6 +2563,12 @@ LintResult RunLint(const AssembleResult& result, const LintOptions& options) {
           if (!state.saved_mx_explicit.empty()) {
             saved_exp = state.saved_mx_explicit.back();
             state.saved_mx_explicit.pop_back();
+          }
+          std::pair<uint8_t, uint8_t> saved_out{kOutcomeUnknown,
+                                                kOutcomeUnknown};
+          if (!state.saved_mx_outcomes.empty()) {
+            saved_out = state.saved_mx_outcomes.back();
+            state.saved_mx_outcomes.pop_back();
           }
           if (saved.first > 0) {
             state.m_width = saved.first;
@@ -1812,12 +2586,18 @@ LintResult RunLint(const AssembleResult& result, const LintOptions& options) {
             state.x_known = false;
             state.x_explicit = false;
           }
+          state.m_exit_outcomes = saved_out.first;
+          state.x_exit_outcomes = saved_out.second;
         } else {
           state.m_known = false;
           state.x_known = false;
           state.m_explicit = false;
           state.x_explicit = false;
+          state.m_exit_outcomes = kOutcomeUnknown;
+          state.x_exit_outcomes = kOutcomeUnknown;
         }
+        state.x_val_known = false;
+        state.y_val_known = false;
       } else if (opcode == 0xFB) {  // XCE
         state.m_width = 1;
         state.x_width = 1;
@@ -1825,11 +2605,82 @@ LintResult RunLint(const AssembleResult& result, const LintOptions& options) {
         state.x_known = true;
         state.m_explicit = true;
         state.x_explicit = true;
+        state.m_exit_outcomes = kOutcomeSet8;
+        state.x_exit_outcomes = kOutcomeSet8;
+        state.x_val_known = false;
+        state.y_val_known = false;
+      }
+
+      // Track constant X/Y loop counters (used for counted save/restore loops)
+      {
+        uint16_t x_mask = (x_width == 2) ? 0xFFFFu : 0x00FFu;
+        if (opcode == 0xA2) {  // LDX #imm
+          if (state.x_known && step_size == 1 + x_width) {
+            uint16_t imm_val = result.rom_data[pc + 1];
+            if (x_width == 2) {
+              imm_val = static_cast<uint16_t>(
+                  imm_val | (static_cast<uint16_t>(result.rom_data[pc + 2]) << 8));
+            }
+            state.x_val = static_cast<uint16_t>(imm_val & x_mask);
+            state.x_val_known = true;
+          } else {
+            state.x_val_known = false;
+          }
+        } else if (opcode == 0xE8) {  // INX
+          if (state.x_known && state.x_val_known) {
+            state.x_val = static_cast<uint16_t>((state.x_val + 1u) & x_mask);
+          } else {
+            state.x_val_known = false;
+          }
+        } else if (opcode == 0xCA) {  // DEX
+          if (state.x_known && state.x_val_known) {
+            state.x_val = static_cast<uint16_t>((state.x_val - 1u) & x_mask);
+          } else {
+            state.x_val_known = false;
+          }
+        } else if (OpcodeWritesX(opcode)) {
+          state.x_val_known = false;
+        }
+        if (opcode == 0xA0) {  // LDY #imm
+          if (state.x_known && step_size == 1 + x_width) {
+            uint16_t imm_val = result.rom_data[pc + 1];
+            if (x_width == 2) {
+              imm_val = static_cast<uint16_t>(
+                  imm_val | (static_cast<uint16_t>(result.rom_data[pc + 2]) << 8));
+            }
+            state.y_val = static_cast<uint16_t>(imm_val & x_mask);
+            state.y_val_known = true;
+          } else {
+            state.y_val_known = false;
+          }
+        } else if (opcode == 0xC8) {  // INY
+          if (state.x_known && state.y_val_known) {
+            state.y_val = static_cast<uint16_t>((state.y_val + 1u) & x_mask);
+          } else {
+            state.y_val_known = false;
+          }
+        } else if (opcode == 0x88) {  // DEY
+          if (state.x_known && state.y_val_known) {
+            state.y_val = static_cast<uint16_t>((state.y_val - 1u) & x_mask);
+          } else {
+            state.y_val_known = false;
+          }
+        } else if (OpcodeWritesY(opcode)) {
+          state.y_val_known = false;
+        }
       }
 
       // Return instructions: check stack, PHB/PLB, hook return kind, and expected_exit_m/x
       if (IsReturnMnemonic(mn)) {
-        routine_returns[routine_start].insert(std::string(mn));
+        if (emit_cfg_diagnostics) {
+          routine_returns[routine_start].insert(std::string(mn));
+        }
+        if (mn != "RTI") {
+          observed_summary.m_outcomes =
+              JoinOutcomes(observed_summary.m_outcomes, state.m_exit_outcomes);
+          observed_summary.x_outcomes =
+              JoinOutcomes(observed_summary.x_outcomes, state.x_exit_outcomes);
+        }
 
         if (options.warn_hook_return && routine_is_hook && mn == "RTS") {
           char buf[128];
@@ -1873,7 +2724,8 @@ LintResult RunLint(const AssembleResult& result, const LintOptions& options) {
         }
 
         if (options.check_hook_exit_state && contract != nullptr &&
-            !contract->skip_abi.value_or(false) && mn != "RTI") {
+            check_contract_exit && !contract->skip_abi.value_or(false) &&
+            mn != "RTI") {
           const char* hook_label =
               !contract->name.empty() ? contract->name.c_str() : "unnamed";
           if (contract->expected_exit_m.has_value()) {
@@ -1927,6 +2779,14 @@ LintResult RunLint(const AssembleResult& result, const LintOptions& options) {
         if (rel_target_16 >= 0x8000 && rel_target_16 <= 0xFFFF) {
           uint32_t target_snes =
               (snes & 0xFF0000u) | static_cast<uint32_t>(rel_target_16);
+          if (target_snes >= blk_start_snes && target_snes < snes &&
+              try_fast_forward_counted_loop(target_snes, snes, opcode, blk,
+                                            m_width, x_width, &state)) {
+            if (next_pc < blk_end_pc) {
+              worklist.emplace_back(next_snes, std::move(state));
+            }
+            continue;
+          }
           worklist.emplace_back(target_snes, state);
         }
         if (next_pc < blk_end_pc) {
@@ -1958,24 +2818,60 @@ LintResult RunLint(const AssembleResult& result, const LintOptions& options) {
         continue;
       }
 
-      if (opcode == 0x20) {  // JSR abs
-        uint32_t target_snes =
-            (snes & 0xFF0000u) |
-            static_cast<uint32_t>(result.rom_data[pc + 1]) |
-            (static_cast<uint32_t>(result.rom_data[pc + 2]) << 8);
-        call_edges.push_back({snes, target_snes, false});
-        enqueue_routine(target_snes);
-      } else if (opcode == 0x22) {  // JSL long
-        uint32_t target_snes =
-            static_cast<uint32_t>(result.rom_data[pc + 1]) |
-            (static_cast<uint32_t>(result.rom_data[pc + 2]) << 8) |
-            (static_cast<uint32_t>(result.rom_data[pc + 3]) << 16);
-        call_edges.push_back({snes, target_snes, true});
-        enqueue_routine(target_snes);
+      if (opcode == 0x20 || opcode == 0x22) {  // JSR abs / JSL long
+        bool is_long = (opcode == 0x22);
+        uint32_t target_snes = 0;
+        if (is_long) {
+          target_snes =
+              static_cast<uint32_t>(result.rom_data[pc + 1]) |
+              (static_cast<uint32_t>(result.rom_data[pc + 2]) << 8) |
+              (static_cast<uint32_t>(result.rom_data[pc + 3]) << 16);
+        } else {
+          target_snes =
+              (snes & 0xFF0000u) |
+              static_cast<uint32_t>(result.rom_data[pc + 1]) |
+              (static_cast<uint32_t>(result.rom_data[pc + 2]) << 8);
+        }
+        if (emit_cfg_diagnostics) {
+          call_edges.push_back({snes, target_snes, is_long});
+        } else {
+          uint32_t target_resolved = 0;
+          if (find_code_block(target_snes, &target_resolved)) {
+            callers_of[target_resolved].insert(routine_start);
+            enqueue_routine(target_resolved);
+          }
+        }
+        RoutineMxSummary callee_summary = effective_summary(target_snes);
+        ApplyFlagSummary(callee_summary.m_outcomes, &state.m_width,
+                         &state.m_known, &state.m_explicit,
+                         &state.m_exit_outcomes);
+        ApplyFlagSummary(callee_summary.x_outcomes, &state.x_width,
+                         &state.x_known, &state.x_explicit,
+                         &state.x_exit_outcomes);
       }
 
       if (next_pc < blk_end_pc) {
         worklist.emplace_back(next_snes, std::move(state));
+      }
+    }
+
+    if (update_summary) {
+      RoutineMxSummary before_eff = effective_summary(routine_start);
+      routine_summaries[routine_start] = observed_summary;
+      RoutineMxSummary after_eff = effective_summary(routine_start);
+      if (SummaryEffectChanged(before_eff, after_eff)) {
+        if (summary_reanalyses[routine_start] >= kMaxSummaryReanalyses) {
+          if (NormalizeForEffect(before_eff.m_outcomes) !=
+              NormalizeForEffect(after_eff.m_outcomes)) {
+            observed_summary.m_outcomes = kOutcomeUnknown;
+          }
+          if (NormalizeForEffect(before_eff.x_outcomes) !=
+              NormalizeForEffect(after_eff.x_outcomes)) {
+            observed_summary.x_outcomes = kOutcomeUnknown;
+          }
+          routine_summaries[routine_start] = observed_summary;
+        }
+        mark_callers_dirty(routine_start);
       }
     }
   };
@@ -1984,11 +2880,12 @@ LintResult RunLint(const AssembleResult& result, const LintOptions& options) {
     while (!routine_queue.empty()) {
       uint32_t entry = routine_queue.front();
       routine_queue.pop_front();
-      analyze_routine(entry);
+      analyze_routine(entry, /*update_summary=*/true);
     }
   };
 
-  // Phase A: analyze seeded hooks, block starts, and discovered JSR/JSL targets
+  // Stage 1: discover routines and converge per-routine M/X exit summaries.
+  // Phase A: analyze seeded hooks, block starts, and discovered JSR/JSL targets.
   drain_queue();
 
   // Phase B: pick up any consecutive unvisited routines sitting after an earlier
@@ -2010,6 +2907,26 @@ LintResult RunLint(const AssembleResult& result, const LintOptions& options) {
         drain_queue();
       }
     }
+  }
+
+  // Fixed-point propagation: re-analyze callers whose callees' effective exit
+  // summaries changed (handles callees defined after callers and multi-level chains).
+  while (!dirty_queue.empty() || !routine_queue.empty()) {
+    drain_queue();
+    if (dirty_queue.empty()) {
+      continue;
+    }
+    uint32_t entry = dirty_queue.front();
+    dirty_queue.pop_front();
+    in_dirty_queue.erase(entry);
+    ++summary_reanalyses[entry];
+    analyze_routine(entry, /*update_summary=*/true);
+  }
+
+  // Stage 2: emit diagnostics once per routine using converged exit summaries.
+  emit_cfg_diagnostics = true;
+  for (uint32_t entry : discovered_routines) {
+    analyze_routine(entry, /*update_summary=*/false);
   }
 
   // Call/return kind consistency check (JSR -> RTL or JSL -> RTS)

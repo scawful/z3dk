@@ -208,6 +208,26 @@ static void record_write_region_here(int pcoffset, int snesoffset, int numbytes)
 		macro_body_file, macro_body_line, allow_override);
 }
 
+static void record_executed_org_here(int snesoffset)
+{
+	const char* cur_file = get_current_file_name();
+	int cur_line = get_current_line() + 1;
+	const char* call_file = nullptr;
+	int call_line = 0;
+	const char* filename = cur_file;
+	int line = cur_line;
+	const char* macro_body_file = nullptr;
+	int macro_body_line = 0;
+	if (get_outermost_macro_callsite(&call_file, &call_line))
+	{
+		filename = call_file;
+		line = call_line;
+		macro_body_file = cur_file;
+		macro_body_line = cur_line;
+	}
+	record_executed_org(snesoffset, filename, line, macro_body_file, macro_body_line);
+}
+
 inline void write1_65816(unsigned int num)
 {
 	verifysnespos();
@@ -754,6 +774,7 @@ void initstuff()
 	addressToLineMapping.reset();
 	reset_rom_spans();
 	reset_write_regions();
+	reset_executed_orgs();
 	current_write_is_code = false;
 	current_org_override = false;
 	current_org_epoch = 0;
@@ -1778,7 +1799,11 @@ void assembleblock(const char * block, int& single_line_for_tracker)
 		current_org_override = current_line_org_override;
 		++current_org_epoch;
 		if (current_line_org_override) current_line_org_override_used = true;
-		if (pass == 2) break_write_region();
+		if (pass == 2)
+		{
+			break_write_region();
+			record_executed_org_here((int)(num & 0xFFFFFF));
+		}
 	}
 #define ret_error(errid) { asar_throw_error(0, error_type_block, errid); return; }
 #define ret_error_params(errid, ...) { asar_throw_error(0, error_type_block, errid, __VA_ARGS__); return; }

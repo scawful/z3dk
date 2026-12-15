@@ -50,6 +50,14 @@ struct WriteRegion {
   bool allow_override = false;
 };
 
+struct ExecutedOrg {
+  uint32_t snes_offset = 0;
+  std::string filename;
+  int line = 0;
+  std::string macro_body_filename;
+  int macro_body_line = 0;
+};
+
 struct SourceFile {
   int id = 0;
   uint32_t crc = 0;
@@ -108,6 +116,7 @@ struct AssembleResult {
   std::vector<Define> defines;
   std::vector<WrittenBlock> written_blocks;
   std::vector<WriteRegion> write_regions;
+  std::vector<ExecutedOrg> executed_orgs;
   std::vector<uint8_t> rom_data;
   int rom_size = 0;
   int mapper = 0;

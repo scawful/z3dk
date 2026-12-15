@@ -707,6 +707,13 @@ EXPORT const struct z3dk_write_region * z3dk_getwriteregions(int * count)
 	return regions;
 }
 
+EXPORT const struct z3dk_org_record * z3dk_getexecutedorgs(int * count)
+{
+	const autoarray<z3dk_org_record>& orgs = get_executed_orgs();
+	*count = orgs.count;
+	return orgs;
+}
+
 /* $EXPORT$
  * Get the mapper currently used by Asar.
  */

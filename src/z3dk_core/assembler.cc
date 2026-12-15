@@ -257,6 +257,20 @@ AssembleResult Assembler::Assemble(const AssembleOptions& options) const {
     result.write_regions.push_back(std::move(region));
   }
 
+  int org_count = 0;
+  const z3dk_org_record* orgs = z3dk_getexecutedorgs(&org_count);
+  result.executed_orgs.reserve(static_cast<size_t>(std::max(0, org_count)));
+  for (int i = 0; i < org_count; ++i) {
+    ExecutedOrg org;
+    org.snes_offset = static_cast<uint32_t>(orgs[i].snesoffset);
+    org.filename = orgs[i].filename ? orgs[i].filename : "";
+    org.line = orgs[i].line;
+    org.macro_body_filename =
+        orgs[i].macro_body_filename ? orgs[i].macro_body_filename : "";
+    org.macro_body_line = orgs[i].macro_body_line;
+    result.executed_orgs.push_back(std::move(org));
+  }
+
   result.mapper = static_cast<int>(asar_getmapper());
 
   result.success = ok && error_count == 0;

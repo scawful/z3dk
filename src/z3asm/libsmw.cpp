@@ -59,6 +59,24 @@ const char* intern_write_region_filename(const char* filename)
 	return ptr;
 }
 
+autoarray<z3dk_org_record> executed_orgs_log;
+std::deque<std::string> executed_org_filenames;
+std::unordered_map<std::string, const char*> executed_org_filename_intern;
+
+const char* intern_executed_org_filename(const char* filename)
+{
+	if (!filename || !filename[0]) return "";
+	std::string key(filename);
+	auto it = executed_org_filename_intern.find(key);
+	if (it != executed_org_filename_intern.end()) {
+		return it->second;
+	}
+	executed_org_filenames.push_back(key);
+	const char* ptr = executed_org_filenames.back().c_str();
+	executed_org_filename_intern.emplace(std::move(key), ptr);
+	return ptr;
+}
+
 } // namespace
 
 void reset_rom_spans()
@@ -240,6 +258,30 @@ void rewind_write_region(int numbytes)
 const autoarray<z3dk_write_region>& get_write_regions()
 {
 	return write_regions_log;
+}
+
+void reset_executed_orgs()
+{
+	executed_orgs_log.reset();
+	executed_org_filename_intern.clear();
+	executed_org_filenames.clear();
+}
+
+void record_executed_org(int snesoffset, const char * filename, int line,
+	const char * macro_body_filename, int macro_body_line)
+{
+	z3dk_org_record record;
+	record.snesoffset = snesoffset & 0xFFFFFF;
+	record.filename = intern_executed_org_filename(filename);
+	record.line = line > 0 ? line : 0;
+	record.macro_body_filename = intern_executed_org_filename(macro_body_filename);
+	record.macro_body_line = (macro_body_filename && macro_body_filename[0] && macro_body_line > 0) ? macro_body_line : 0;
+	executed_orgs_log.append(record);
+}
+
+const autoarray<z3dk_org_record>& get_executed_orgs()
+{
+	return executed_orgs_log;
 }
 
 // RPG Hacker: Uses binary search to find the insert position of our ROM write

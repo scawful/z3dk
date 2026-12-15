@@ -57,6 +57,14 @@ struct z3dk_write_region {
 	int allow_override;
 };
 
+struct z3dk_org_record {
+	int snesoffset;
+	const char * filename;
+	int line;
+	const char * macro_body_filename;
+	int macro_body_line;
+};
+
 extern autoarray<writtenblockdata> writtenblocks;
 extern std::vector<writtenblockdata> found_rats_tags;
 extern bool found_rats_tags_initialized;
@@ -72,6 +80,10 @@ void record_write_region(int pcoffset, int snesoffset, int numbytes,
 	bool allow_override = false);
 void rewind_write_region(int numbytes);
 const autoarray<z3dk_write_region>& get_write_regions();
+void reset_executed_orgs();
+void record_executed_org(int snesoffset, const char * filename, int line,
+	const char * macro_body_filename = nullptr, int macro_body_line = 0);
+const autoarray<z3dk_org_record>& get_executed_orgs();
 
 inline int snestopc(int addr)
 {

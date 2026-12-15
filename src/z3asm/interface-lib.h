@@ -89,6 +89,14 @@ struct z3dk_write_region {
 	int allow_override;
 };
 
+struct z3dk_org_record {
+	int snesoffset;
+	const char * filename;
+	int line;
+	const char * macro_body_filename;
+	int macro_body_line;
+};
+
 struct patchparams {
 	// The size of this struct. Set to (int)sizeof(patchparams).
 	int structsize;
@@ -240,6 +248,11 @@ const struct z3dk_rom_span * z3dk_getromspans(int * count);
  * during pass 2, with source file and 1-based line provenance.
  */
 const struct z3dk_write_region * z3dk_getwriteregions(int * count);
+
+/* Get the list of org directives executed during pass 2, with source
+ * file and 1-based line provenance.
+ */
+const struct z3dk_org_record * z3dk_getexecutedorgs(int * count);
 
 /* Get the mapper currently used by Asar.
  */

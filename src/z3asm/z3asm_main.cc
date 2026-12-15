@@ -23,7 +23,12 @@
 #endif
 
 #ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <io.h>
+#include <windows.h>
+#include <shellapi.h>
 #define isatty _isatty
 #define fileno _fileno
 #else
@@ -33,6 +38,65 @@
 namespace fs = std::filesystem;
 
 namespace {
+
+fs::path PathFromUtf8(const std::string& utf8) {
+#ifdef _WIN32
+  std::u8string u8(reinterpret_cast<const char8_t*>(utf8.data()), utf8.size());
+  return fs::path(u8);
+#else
+  return fs::path(utf8);
+#endif
+}
+
+std::string PathToUtf8(const fs::path& path) {
+#ifdef _WIN32
+  std::u8string u8 = path.u8string();
+  return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+#else
+  return path.string();
+#endif
+}
+
+std::string PathToGenericUtf8(const fs::path& path) {
+#ifdef _WIN32
+  std::u8string u8 = path.generic_u8string();
+  return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+#else
+  return path.generic_string();
+#endif
+}
+
+#ifdef _WIN32
+bool GetUtf8CommandLineArgs(std::vector<std::string>* storage,
+                            std::vector<const char*>* argv_out) {
+  int wargc = 0;
+  LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
+  if (!wargv || wargc <= 0) {
+    return false;
+  }
+  storage->clear();
+  storage->reserve(static_cast<size_t>(wargc));
+  for (int i = 0; i < wargc; ++i) {
+    int len = WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, nullptr, 0,
+                                  nullptr, nullptr);
+    if (len <= 1) {
+      storage->emplace_back();
+      continue;
+    }
+    std::string utf8(static_cast<size_t>(len - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, utf8.data(), len,
+                        nullptr, nullptr);
+    storage->push_back(std::move(utf8));
+  }
+  LocalFree(wargv);
+  argv_out->clear();
+  argv_out->reserve(storage->size());
+  for (const auto& arg : *storage) {
+    argv_out->push_back(arg.c_str());
+  }
+  return true;
+}
+#endif
 
 const char* kColorReset = "\033[0m";
 const char* kColorRed = "\033[1;31m";
@@ -332,18 +396,18 @@ std::optional<std::pair<std::string, std::string>> ParseDefine(const std::string
 }
 
 std::string Basename(const std::string& path) {
-  fs::path p(path);
-  return p.filename().string();
+  fs::path p = PathFromUtf8(path);
+  return PathToUtf8(p.filename());
 }
 
 std::string FileStem(const std::string& path) {
-  fs::path p(path);
-  return p.stem().string();
+  fs::path p = PathFromUtf8(path);
+  return PathToUtf8(p.stem());
 }
 
 std::string FileExtension(const std::string& path) {
-  fs::path p(path);
-  return p.extension().string();
+  fs::path p = PathFromUtf8(path);
+  return PathToUtf8(p.extension());
 }
 
 std::optional<EmitTarget::Kind> ParseEmitKind(const std::string& kind,
@@ -769,7 +833,7 @@ bool ReadFile(const fs::path& path, std::vector<uint8_t>* data,
   std::ifstream file(path, std::ios::binary);
   if (!file.is_open()) {
     if (error) {
-      *error = "Unable to read file: " + path.string();
+      *error = "Unable to read file: " + PathToUtf8(path);
     }
     return false;
   }
@@ -782,7 +846,7 @@ bool WriteBinaryFile(const fs::path& path, const std::vector<uint8_t>& data,
   std::ofstream file(path, std::ios::binary);
   if (!file.is_open()) {
     if (error) {
-      *error = "Unable to write file: " + path.string();
+      *error = "Unable to write file: " + PathToUtf8(path);
     }
     return false;
   }
@@ -790,7 +854,7 @@ bool WriteBinaryFile(const fs::path& path, const std::vector<uint8_t>& data,
              static_cast<std::streamsize>(data.size()));
   if (!file.good()) {
     if (error) {
-      *error = "Failed to write file: " + path.string();
+      *error = "Failed to write file: " + PathToUtf8(path);
     }
     return false;
   }
@@ -802,14 +866,14 @@ std::string DefaultSymbolsPath(const CliOptions& options) {
     return options.symbols_path;
   }
   if (!options.rom_path.empty()) {
-    fs::path path(options.rom_path);
-    return path.replace_extension(".sym").string();
+    fs::path path = PathFromUtf8(options.rom_path);
+    return PathToUtf8(path.replace_extension(".sym"));
   }
   if (options.use_stdin) {
     return "stdin.sym";
   }
-  fs::path path(options.asm_path);
-  return path.replace_extension(".sym").string();
+  fs::path path = PathFromUtf8(options.asm_path);
+  return PathToUtf8(path.replace_extension(".sym"));
 }
 
 std::vector<std::pair<std::string, std::string>> MergeDefines(
@@ -834,35 +898,46 @@ std::string RelativeIfInsideCwd(const fs::path& path) {
   std::error_code ec;
   fs::path rel = fs::relative(path, fs::current_path(), ec);
   if (ec || rel.empty() || *rel.begin() == "..") {
-    return path.lexically_normal().string();
+    return PathToUtf8(path.lexically_normal());
   }
-  return rel.generic_string();
+  return PathToGenericUtf8(rel);
 }
 
 // Rewrites absolute source paths under the working directory to relative
 // ones in the source map and in the WLA symbols [source files] section.
 void RelativizeSourcePaths(z3dk::AssembleResult* result) {
   for (auto& file : result->source_map.files) {
-    if (fs::path(file.path).is_absolute()) {
-      file.path = RelativeIfInsideCwd(file.path);
+    fs::path p = PathFromUtf8(file.path);
+    if (p.is_absolute()) {
+      file.path = RelativeIfInsideCwd(p);
     }
   }
   for (auto& region : result->write_regions) {
-    if (!region.filename.empty() && fs::path(region.filename).is_absolute()) {
-      region.filename = RelativeIfInsideCwd(region.filename);
+    if (!region.filename.empty()) {
+      fs::path p = PathFromUtf8(region.filename);
+      if (p.is_absolute()) {
+        region.filename = RelativeIfInsideCwd(p);
+      }
     }
-    if (!region.macro_body_filename.empty() &&
-        fs::path(region.macro_body_filename).is_absolute()) {
-      region.macro_body_filename = RelativeIfInsideCwd(region.macro_body_filename);
+    if (!region.macro_body_filename.empty()) {
+      fs::path p = PathFromUtf8(region.macro_body_filename);
+      if (p.is_absolute()) {
+        region.macro_body_filename = RelativeIfInsideCwd(p);
+      }
     }
   }
   for (auto& org : result->executed_orgs) {
-    if (!org.filename.empty() && fs::path(org.filename).is_absolute()) {
-      org.filename = RelativeIfInsideCwd(org.filename);
+    if (!org.filename.empty()) {
+      fs::path p = PathFromUtf8(org.filename);
+      if (p.is_absolute()) {
+        org.filename = RelativeIfInsideCwd(p);
+      }
     }
-    if (!org.macro_body_filename.empty() &&
-        fs::path(org.macro_body_filename).is_absolute()) {
-      org.macro_body_filename = RelativeIfInsideCwd(org.macro_body_filename);
+    if (!org.macro_body_filename.empty()) {
+      fs::path p = PathFromUtf8(org.macro_body_filename);
+      if (p.is_absolute()) {
+        org.macro_body_filename = RelativeIfInsideCwd(p);
+      }
     }
   }
   if (result->wla_symbols.empty()) {
@@ -881,8 +956,9 @@ void RelativizeSourcePaths(z3dk::AssembleResult* result) {
       size_t second = first == std::string::npos ? first : line.find(' ', first + 1);
       if (second != std::string::npos) {
         std::string path = line.substr(second + 1);
-        if (fs::path(path).is_absolute()) {
-          line = line.substr(0, second + 1) + RelativeIfInsideCwd(path);
+        fs::path p = PathFromUtf8(path);
+        if (p.is_absolute()) {
+          line = line.substr(0, second + 1) + RelativeIfInsideCwd(p);
         }
       }
     }
@@ -896,11 +972,11 @@ std::vector<std::string> ResolveIncludePaths(
   std::vector<std::string> out;
   out.reserve(paths.size());
   for (const auto& path : paths) {
-    fs::path resolved = path;
+    fs::path resolved = PathFromUtf8(path);
     if (!resolved.is_absolute() && !base_dir.empty()) {
       resolved = base_dir / resolved;
     }
-    out.push_back(resolved.lexically_normal().string());
+    out.push_back(PathToUtf8(resolved.lexically_normal()));
   }
   return out;
 }
@@ -909,11 +985,11 @@ std::string ResolveConfigPath(const std::string& path, const fs::path& base_dir)
   if (path.empty()) {
     return path;
   }
-  fs::path resolved(path);
+  fs::path resolved = PathFromUtf8(path);
   if (!resolved.is_absolute() && !base_dir.empty()) {
     resolved = base_dir / resolved;
   }
-  return resolved.lexically_normal().string();
+  return PathToUtf8(resolved.lexically_normal());
 }
 
 bool DoInit(const CliOptions& options, std::string* error) {
@@ -984,6 +1060,16 @@ bool DoInit(const CliOptions& options, std::string* error) {
 }  // namespace
 
 int main(int argc, const char* argv[]) {
+#ifdef _WIN32
+  SetConsoleOutputCP(CP_UTF8);
+  SetConsoleCP(CP_UTF8);
+  std::vector<std::string> utf8_arg_storage;
+  std::vector<const char*> utf8_argv;
+  if (GetUtf8CommandLineArgs(&utf8_arg_storage, &utf8_argv)) {
+    argc = static_cast<int>(utf8_argv.size());
+    argv = utf8_argv.data();
+  }
+#endif
   CliOptions options;
   std::string error;
   bool interactive_mode = false;
@@ -1040,7 +1126,7 @@ int main(int argc, const char* argv[]) {
   if (options.use_stdin) {
     std::string virtual_name =
         options.stdin_name.empty() ? "<stdin>" : options.stdin_name;
-    fs::path virtual_path(virtual_name);
+    fs::path virtual_path = PathFromUtf8(virtual_name);
     if (virtual_path.is_absolute()) {
       asm_path = virtual_path.lexically_normal();
     } else {
@@ -1050,9 +1136,9 @@ int main(int argc, const char* argv[]) {
     stdin_contents.emplace(std::istreambuf_iterator<char>(std::cin),
                            std::istreambuf_iterator<char>());
   } else {
-    asm_path = fs::absolute(options.asm_path);
+    asm_path = fs::absolute(PathFromUtf8(options.asm_path));
     if (!fs::exists(asm_path)) {
-      std::cerr << "ASM file not found: " << asm_path.string() << "\n";
+      std::cerr << "ASM file not found: " << PathToUtf8(asm_path) << "\n";
       return 1;
     }
     asm_dir = asm_path.parent_path();
@@ -1062,9 +1148,9 @@ int main(int argc, const char* argv[]) {
   if (config_path.empty()) {
     fs::path candidate = asm_dir / "z3dk.toml";
     if (fs::exists(candidate)) {
-      config_path = candidate.string();
+      config_path = PathToUtf8(candidate);
     } else if (fs::exists("z3dk.toml")) {
-      config_path = fs::absolute("z3dk.toml").string();
+      config_path = PathToUtf8(fs::absolute("z3dk.toml"));
     }
   }
 
@@ -1104,7 +1190,7 @@ int main(int argc, const char* argv[]) {
 
   fs::path config_dir;
   if (!config_path.empty()) {
-    config_dir = fs::path(config_path).parent_path();
+    config_dir = PathFromUtf8(config_path).parent_path();
   }
 
   if (options.symbols_format.empty() && config.symbols_format.has_value()) {
@@ -1128,9 +1214,9 @@ int main(int argc, const char* argv[]) {
         return 1;
       }
       if (!config_dir.empty()) {
-        fs::path emit_path(target.path);
+        fs::path emit_path = PathFromUtf8(target.path);
         if (!emit_path.is_absolute()) {
-          target.path = (config_dir / emit_path).lexically_normal().string();
+          target.path = PathToUtf8((config_dir / emit_path).lexically_normal());
         }
       }
       options.emits.push_back(target);
@@ -1139,7 +1225,7 @@ int main(int argc, const char* argv[]) {
 
   std::vector<std::string> include_paths =
       ResolveIncludePaths(config.include_paths, config_dir);
-  include_paths.push_back(asm_dir.string());
+  include_paths.push_back(PathToUtf8(asm_dir));
   std::vector<std::string> cli_include_paths =
       ResolveIncludePaths(options.include_paths, fs::current_path());
   include_paths.insert(include_paths.end(), cli_include_paths.begin(),
@@ -1154,8 +1240,8 @@ int main(int argc, const char* argv[]) {
   std::vector<uint8_t> rom_data;
   if (options.blank_rom && options.rom_size.has_value()) {
     rom_data.assign(*options.rom_size, 0);
-  } else if (!options.rom_path.empty() && fs::exists(options.rom_path)) {
-    if (!ReadFile(options.rom_path, &rom_data, &error)) {
+  } else if (!options.rom_path.empty() && fs::exists(PathFromUtf8(options.rom_path))) {
+    if (!ReadFile(PathFromUtf8(options.rom_path), &rom_data, &error)) {
       std::cerr << error << "\n";
       return 1;
     }
@@ -1171,38 +1257,38 @@ int main(int argc, const char* argv[]) {
   z3dk::AssembleOptions assemble_options;
   // Pass the main file relative to the working directory when possible, as
   // the asar CLI does, so .sym [source files] and source maps stay relative.
-  assemble_options.patch_path = asm_path.string();
+  assemble_options.patch_path = PathToUtf8(asm_path);
   assemble_options.rom_data = std::move(rom_data);
   assemble_options.include_paths = std::move(include_paths);
   assemble_options.defines = std::move(defines);
   if (stdin_contents.has_value()) {
     z3dk::MemoryFile mem_file;
-    mem_file.path = asm_path.string();
+    mem_file.path = PathToUtf8(asm_path);
     mem_file.contents = std::move(*stdin_contents);
     assemble_options.memory_files.push_back(std::move(mem_file));
   }
-  fs::path exe_dir = fs::absolute(argv[0]).parent_path();
+  fs::path exe_dir = fs::absolute(PathFromUtf8(argv[0])).parent_path();
   fs::path default_std_includes = exe_dir / "stdincludes.txt";
   if (fs::exists(default_std_includes)) {
-    assemble_options.std_includes_path = default_std_includes.string();
+    assemble_options.std_includes_path = PathToUtf8(default_std_includes);
   }
   fs::path default_std_defines = exe_dir / "stddefines.txt";
   if (fs::exists(default_std_defines)) {
-    assemble_options.std_defines_path = default_std_defines.string();
+    assemble_options.std_defines_path = PathToUtf8(default_std_defines);
   }
   if (config.std_includes_path.has_value()) {
-    fs::path std_includes = *config.std_includes_path;
+    fs::path std_includes = PathFromUtf8(*config.std_includes_path);
     if (!std_includes.is_absolute() && !config_dir.empty()) {
       std_includes = config_dir / std_includes;
     }
-    assemble_options.std_includes_path = std_includes.lexically_normal().string();
+    assemble_options.std_includes_path = PathToUtf8(std_includes.lexically_normal());
   }
   if (config.std_defines_path.has_value()) {
-    fs::path std_defines = *config.std_defines_path;
+    fs::path std_defines = PathFromUtf8(*config.std_defines_path);
     if (!std_defines.is_absolute() && !config_dir.empty()) {
       std_defines = config_dir / std_defines;
     }
-    assemble_options.std_defines_path = std_defines.lexically_normal().string();
+    assemble_options.std_defines_path = PathToUtf8(std_defines.lexically_normal());
   }
   assemble_options.capture_nocash_symbols =
       options.symbols_format == "nocash";
@@ -1292,7 +1378,7 @@ int main(int argc, const char* argv[]) {
 
   if (overall_success) {
     if (!options.rom_path.empty()) {
-      if (!WriteBinaryFile(options.rom_path, result.rom_data, &error)) {
+      if (!WriteBinaryFile(PathFromUtf8(options.rom_path), result.rom_data, &error)) {
         std::cerr << error << "\n";
         return 1;
       }

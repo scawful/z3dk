@@ -223,6 +223,14 @@ if(WIN32)
 		"${CMAKE_CURRENT_SOURCE_DIR}/res/windows/asar.rc"
 	)
 
+	if(MSVC)
+		list(
+			APPEND ASAR_RESOURCE_FILES
+
+			"${CMAKE_CURRENT_SOURCE_DIR}/res/windows/z3asm.manifest"
+		)
+	endif()
+
 	list(
 		APPEND ASAR_LIB_RESOURCE_FILES
 
@@ -277,6 +285,10 @@ if(ASAR_GEN_EXE)
 	target_compile_definitions(z3asm PRIVATE "Z3DK_GIT_SHA=\"${Z3DK_GIT_SHA}\"")
 
 	set_asar_shared_properties(z3asm "T" TRUE)
+
+	if(WIN32)
+		target_link_libraries(z3asm PRIVATE shell32)
+	endif()
 
 	if(ASAR_COVERAGE)
 		target_compile_options(z3asm PRIVATE -fprofile-arcs -ftest-coverage)
